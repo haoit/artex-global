@@ -60,3 +60,7 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.11.0 // indirect
 )
+
+// Local vendored norma with compiled-in host-safety floor (tool/hostguard.go).
+// Re-apply the patch when bumping the norma version.
+replace github.com/Autumn-27/norma => ./third_party/norma
