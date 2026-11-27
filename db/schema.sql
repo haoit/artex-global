@@ -861,6 +861,18 @@ INSERT INTO mcp_servers (name, transport, url, env, enabled)
 VALUES ('ScopeSentry', 'http', NULL, '{"X-API-Key":""}', false)
 ON CONFLICT (name) DO NOTHING;
 
+-- 默认数据源占位：Microsoft Playwright MCP（浏览器自动化）。
+-- stdio 传输，`npx @playwright/mcp@latest --extension` 通过 Playwright MCP Bridge
+-- 扩展接管用户“已打开的 Chrome”标签页（复用登录态，无需另开无头浏览器）。
+-- 启用前：安装 Chrome 扩展，把弹窗里的 token 填入 env.PLAYWRIGHT_MCP_EXTENSION_TOKEN，再启用。
+-- token 留空占位，绝不写入真实密钥；仅在缺失时插入，不覆盖用户已配置/已启用的服务器。
+-- 工具默认由 playwright-mcp 技能按需解锁（skill.mcps=Playwright），未装该技能也可直接对 Agent 可见。
+INSERT INTO mcp_servers (name, transport, command, args, env, enabled)
+VALUES ('Playwright', 'stdio', 'npx',
+        '["@playwright/mcp@latest","--extension"]',
+        '{"PLAYWRIGHT_MCP_EXTENSION_TOKEN":""}', false)
+ON CONFLICT (name) DO NOTHING;
+
 CREATE TABLE IF NOT EXISTS mcp_tools_cache (
     id            BIGSERIAL PRIMARY KEY,
     server_id     BIGINT NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,
