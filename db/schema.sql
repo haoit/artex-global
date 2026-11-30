@@ -861,6 +861,27 @@ INSERT INTO mcp_servers (name, transport, url, env, enabled)
 VALUES ('ScopeSentry', 'http', NULL, '{"X-API-Key":""}', false)
 ON CONFLICT (name) DO NOTHING;
 
+-- 默认数据源占位：Microsoft Playwright MCP（浏览器自动化），两种模式。
+-- 可见性按 Agent 在「系统 → MCP」配置；playwright-mcp 技能只是使用说明，不做门控。
+-- 均留空密钥占位，仅在缺失时插入，不覆盖用户已配置/已启用的服务器。
+--
+-- 1) Playwright —— 默认。`--isolated --headless` 匿名隔离浏览器：每次全新、不保存
+--    登录态，无窗口（后台运行），自带 Chromium，无需任何密钥。常规浏览自动化用这个。
+--    想看到窗口调试时去掉 `--headless`。
+INSERT INTO mcp_servers (name, transport, command, args, env, enabled)
+VALUES ('Playwright', 'stdio', 'npx',
+        '["@playwright/mcp@latest","--isolated","--headless"]', '{}', false)
+ON CONFLICT (name) DO NOTHING;
+-- 2) Playwright-Chrome —— 可选。`--extension` 通过 Playwright MCP Bridge 扩展接管
+--    用户“已打开的 Chrome”标签页（复用登录态）。启用前安装扩展并把弹窗 token 填入
+--    env.PLAYWRIGHT_MCP_EXTENSION_TOKEN。仅在确需真实登录态时才给某个 Agent 开放。
+--    名称不含空格：工具名 mcp__Playwright-Chrome__* 需匹配 [A-Za-z0-9_-]。
+INSERT INTO mcp_servers (name, transport, command, args, env, enabled)
+VALUES ('Playwright-Chrome', 'stdio', 'npx',
+        '["@playwright/mcp@latest","--extension"]',
+        '{"PLAYWRIGHT_MCP_EXTENSION_TOKEN":""}', false)
+ON CONFLICT (name) DO NOTHING;
+
 CREATE TABLE IF NOT EXISTS mcp_tools_cache (
     id            BIGSERIAL PRIMARY KEY,
     server_id     BIGINT NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,

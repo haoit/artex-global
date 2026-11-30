@@ -43,7 +43,11 @@ func connectMCP(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
 		if m.Command == "" {
 			return nil, errors.New(errMCPStdioNoCommand)
 		}
-		return mcp.NewStdioClient(ctx, m.Name, m.Command, jsonStrMap(m.Env), jsonStrSlice(m.Args)...)
+		// Resolve bare commands (e.g. npx) to an absolute path and fix the child
+		// PATH, so an npx-based server like the browser MCP starts regardless of
+		// how artex itself was launched (nvm/launchd often lack Node on PATH).
+		cmd, env := resolveStdioCommand(m.Command, jsonStrMap(m.Env))
+		return mcp.NewStdioClient(ctx, m.Name, cmd, env, jsonStrSlice(m.Args)...)
 	case "http":
 		if m.URL == "" {
 			return nil, errors.New(errMCPHTTPNoURL)

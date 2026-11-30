@@ -368,6 +368,14 @@ func (s *Server) runScriptTool(ctx context.Context, key string, execRaw json.Raw
 	if strings.TrimSpace(spec.Code) == "" {
 		return actool.Errorf("script code 为空"), nil
 	}
+	if msg, denied := actool.HostDeniedCommand(spec.Code); denied {
+		return actool.Errorf(msg), nil
+	}
+	if pj, _ := json.Marshal(params); len(pj) > 0 {
+		if msg, denied := actool.HostDeniedCommand(string(pj)); denied {
+			return actool.Errorf(msg), nil
+		}
+	}
 	interp := s.pythonInterpreter()
 	if interp == "" {
 		return actool.Errorf("未配置且未检测到 python 解释器(在系统配置里设置)"), nil
