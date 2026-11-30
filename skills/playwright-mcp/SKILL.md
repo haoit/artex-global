@@ -1,54 +1,56 @@
 ---
 name: playwright-mcp
-description: Drive a real Chrome the user already has open — navigate, read the page, click, type, screenshot — through Microsoft's Playwright MCP over the Playwright MCP Bridge extension. Use when a task needs browser automation against a live, logged-in Chrome tab (reusing the user's cookies/session) rather than a fresh headless browser.
+description: Browser automation through Microsoft's Playwright MCP. Default is an anonymous isolated browser (its own fresh Chromium, no saved login); an opt-in mode attaches to the user's already-open real Chrome tab via the Playwright MCP Bridge extension when a task genuinely needs their logged-in session.
 ---
 
-# Browser automation with Playwright MCP (attach to existing Chrome)
+# Browser automation with Playwright MCP
 
-This skill is the usage guide for the **`Playwright`** MCP server (Microsoft
-`@playwright/mcp`), launched with `--extension` so it drives a Chrome tab the user
-**already has open** via the *Playwright MCP Bridge* extension. You get the real
-browser with the user's existing login state — no separate headless browser, no
-re-auth.
+Artex ships **two** Playwright MCP servers (Microsoft `@playwright/mcp`). Both
+expose the same `browser_*` tools; they differ only in which browser they drive:
 
-The tools appear as `mcp__Playwright__browser_*`. They are available to any agent
-that has been granted the `Playwright` MCP under **System → MCP** (per-agent
-visibility) — this skill does NOT gate them, so a reachable agent can use the
-browser without having to invoke the skill first. Always read each tool's own
-schema (description) before use; the exact argument names come from the live
-server, not from this page.
+| Server | Launch | Browser | Use for |
+| --- | --- | --- | --- |
+| **`Playwright`** (default) | `--isolated` | its **own** fresh Chromium, anonymous, no saved cookies/login | normal browsing/automation — the default for most work |
+| **`Playwright-Chrome`** (opt-in) | `--extension` | the user's **already-open real Chrome tab** (logged-in session) via the *Playwright MCP Bridge* extension | only when the task needs the user's live login/session |
 
-## How it differs from `playwright-cli`
+**Default to `Playwright` (anonymous).** Reach for `Playwright-Chrome` only when a
+task truly requires the user's existing logged-in session in their real browser —
+it touches their real tab, so it is a per-agent opt-in, not the default.
 
-- `playwright-cli` = a bundled CLI that opens its **own** browser. Good when you
-  don't need the user's session and want a clean, scriptable environment.
-- `playwright-mcp` (this skill) = attaches to the user's **existing Chrome tab**
-  through the extension bridge. Use it when the task needs the user's live
-  session, logged-in cookies, or a page they already have open.
+Tools appear as `mcp__Playwright__browser_*` (or `mcp__Playwright-Chrome__browser_*`).
+They are available to any agent granted that server under **System → MCP**
+(per-agent visibility); this skill does NOT gate them. Always read each tool's own
+schema before use; exact argument names come from the live server.
 
-## One-time setup (done by the user)
+## Which agent gets which
 
-Artex ships a disabled `Playwright` MCP server. Before the tools work:
+Grant servers per agent under **System → MCP**. Typical setup: the executor
+(`worker`) gets the default **`Playwright`** (anonymous); only an agent that must
+act in the real logged-in tab (e.g. `pentest`) gets **`Playwright-Chrome`**. An
+agent never needs both.
 
-1. **Install the extension** — *Playwright MCP Bridge* from the Chrome Web
-   Store. After install, click its toolbar icon: the popup shows a connection
-   **token**.
-2. **Store the token in Artex** — open the MCP page
-   (`web → System → MCP`), edit the **Playwright** server, and set the env var
-   `PLAYWRIGHT_MCP_EXTENSION_TOKEN` to that token. This lets the bridge connect
-   without a manual approval on every reconnect.
-3. **Enable the server** and save.
+## Setup
+
+**`Playwright` (default, anonymous)** needs nothing but Node.js/`npx` on the Artex
+host — no token, no extension. Enable it and grant it to the relevant agent. Done.
+
+**`Playwright-Chrome` (opt-in, real tab)** also needs the bridge extension:
+
+1. **Install the extension** — *Playwright MCP Bridge* from the Chrome Web Store.
+   Click its toolbar icon: the popup shows a connection **token**.
+2. **Store the token** — in **System → MCP**, edit **`Playwright-Chrome`** and set
+   env `PLAYWRIGHT_MCP_EXTENSION_TOKEN` to that token (so it reconnects without a
+   manual approval each time).
+3. **Enable** the server and grant it to the agent that needs the real tab.
 4. **Pick the tab** — on first connection the extension asks which Chrome tab to
-   expose. Choose the tab you want Artex to drive.
+   expose; choose the logged-in tab you want driven.
 
-Prerequisite: Node.js / `npx` available on the Artex host (the server runs
-`npx @playwright/mcp@latest --extension`). The token is a secret — it is stored
-per-install in the DB, never committed; the shipped seed row leaves it empty.
+The token is a secret: stored per-install in the DB, never committed (the seed row
+leaves it empty).
 
 If the tools don't show up: confirm the server is **enabled**, the acting agent
-has the `Playwright` MCP granted under **System → MCP** (the agent that actually
-drives the browser — e.g. `worker` — not only `pentest`), the token matches the
-current extension popup, and the extension is connected to a tab.
+has that server granted under **System → MCP**, and — for `Playwright-Chrome` — the
+token matches the current extension popup and the extension is connected to a tab.
 
 ## Core workflow
 
@@ -95,7 +97,10 @@ browser_snapshot                      # verify the post-submit page
 
 ## Safety and etiquette
 
-This is the user's **real** browser with their real sessions. Treat it as such:
+With **`Playwright-Chrome`** you are driving the user's **real** browser and their
+real logged-in sessions — the strictest care applies. With the anonymous
+**`Playwright`** there is no saved login, but the actions still reach real sites,
+so the outbound/destructive cautions below still hold.
 
 - **Confirm before anything irreversible or outbound** — submitting a form,
   sending a message, posting, purchasing, deleting, or changing account
