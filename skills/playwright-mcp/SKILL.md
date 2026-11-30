@@ -10,7 +10,7 @@ expose the same `browser_*` tools; they differ only in which browser they drive:
 
 | Server | Launch | Browser | Use for |
 | --- | --- | --- | --- |
-| **`Playwright`** (default) | `--isolated` | its **own** fresh Chromium, anonymous, no saved cookies/login | normal browsing/automation — the default for most work |
+| **`Playwright`** (default) | `--isolated --headless` | its **own** fresh Chromium, anonymous, no saved cookies/login, **no visible window** | normal browsing/automation — the default for most work |
 | **`Playwright-Chrome`** (opt-in) | `--extension` | the user's **already-open real Chrome tab** (logged-in session) via the *Playwright MCP Bridge* extension | only when the task needs the user's live login/session |
 
 **Default to `Playwright` (anonymous).** Reach for `Playwright-Chrome` only when a
@@ -33,6 +33,8 @@ agent never needs both.
 
 **`Playwright` (default, anonymous)** needs nothing but Node.js/`npx` on the Artex
 host — no token, no extension. Enable it and grant it to the relevant agent. Done.
+It runs **headless** (no window) by default; drop `--headless` from its args under
+System → MCP if you want to watch the browser while debugging.
 
 **`Playwright-Chrome` (opt-in, real tab)** also needs the bridge extension:
 

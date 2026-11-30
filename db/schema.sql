@@ -865,11 +865,12 @@ ON CONFLICT (name) DO NOTHING;
 -- 可见性按 Agent 在「系统 → MCP」配置；playwright-mcp 技能只是使用说明，不做门控。
 -- 均留空密钥占位，仅在缺失时插入，不覆盖用户已配置/已启用的服务器。
 --
--- 1) Playwright —— 默认。`--isolated` 匿名隔离浏览器：每次全新、不保存登录态，
---    自带 Chromium，无需任何密钥。常规浏览自动化用这个。
+-- 1) Playwright —— 默认。`--isolated --headless` 匿名隔离浏览器：每次全新、不保存
+--    登录态，无窗口（后台运行），自带 Chromium，无需任何密钥。常规浏览自动化用这个。
+--    想看到窗口调试时去掉 `--headless`。
 INSERT INTO mcp_servers (name, transport, command, args, env, enabled)
 VALUES ('Playwright', 'stdio', 'npx',
-        '["@playwright/mcp@latest","--isolated"]', '{}', false)
+        '["@playwright/mcp@latest","--isolated","--headless"]', '{}', false)
 ON CONFLICT (name) DO NOTHING;
 -- 2) Playwright-Chrome —— 可选。`--extension` 通过 Playwright MCP Bridge 扩展接管
 --    用户“已打开的 Chrome”标签页（复用登录态）。启用前安装扩展并把弹窗 token 填入
