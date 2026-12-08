@@ -2,17 +2,15 @@
 
 import * as React from "react";
 
-import { useTranslations } from "next-intl";
-
 import { ExplorationGraph } from "@/components/exploration-graph";
+import { t } from "@/i18n";
 import { api } from "@/lib/api";
 import type { Edge, TaskNode } from "@/lib/types";
 
 // FindingLineageView renders the exploration sub-graph from the task's initial
-// node down to this finding's node — the same 攻击链路图 canvas as the task graph,
+// node down to this finding's node — the same exploration graph canvas as the task graph,
 // scoped to just this finding's lineage.
 export function FindingLineageView({ findingId }: { findingId: string }) {
-  const t = useTranslations("explorationGraph");
   const [nodes, setNodes] = React.useState<TaskNode[]>([]);
   const [edges, setEdges] = React.useState<Edge[]>([]);
   const [loaded, setLoaded] = React.useState(false);
@@ -26,9 +24,7 @@ export function FindingLineageView({ findingId }: { findingId: string }) {
         setNodes(g.nodes ?? []);
         setEdges(g.edges ?? []);
       })
-      .catch(() => {
-        /* 조회 실패는 무시한다 (finally 에서 로딩 상태 해제) */
-      })
+      .catch((error) => console.error("Failed to load finding lineage:", error))
       .finally(() => {
         if (alive) setLoaded(true);
       });
@@ -38,7 +34,13 @@ export function FindingLineageView({ findingId }: { findingId: string }) {
   }, [findingId]);
 
   if (loaded && nodes.length === 0) {
-    return <p className="text-muted-foreground p-6 text-sm">{t("lineage.empty")}</p>;
+    return (
+      <p className="text-muted-foreground p-6 text-sm">
+        {t(
+          "No lineage to display (this vulnerability is not linked to an exploration node, or its task has been deleted).",
+        )}
+      </p>
+    );
   }
 
   return (
@@ -46,7 +48,7 @@ export function FindingLineageView({ findingId }: { findingId: string }) {
       nodes={nodes}
       edges={edges}
       className="h-[68vh]"
-      emptyHint={loaded ? t("lineage.emptyHint") : t("lineage.loading")}
+      emptyHint={loaded ? t("No lineage") : t("Loading…")}
     />
   );
 }

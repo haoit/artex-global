@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# ARTEX 업데이트 스크립트: ① Docker 업데이트(새 이미지를 받아 재구성)  ② 로컬 컴파일 업데이트(바이너리 재빌드)
-# install.sh 와 짝을 이룹니다. install 은 최초 설치를, update 는 새 버전으로의 업그레이드를 담당합니다.
-# DB 마이그레이션은 직접 실행할 필요가 없습니다. artex 는 기동할 때마다 schema.sql 을 멱등하게 다시 돌리므로(ADD COLUMN/CREATE
-# INDEX IF NOT EXISTS 포함) "재시작이 곧 마이그레이션"입니다. 데이터(pgdata 볼륨, ./data, ./skills)는 영향을 받지 않습니다.
+# ARTEX update script: (1) Docker update (rebuild the image from this checkout)  (2) local build update (rebuild the binary)
+# Counterpart of install.sh: install handles the first-time setup, update upgrades to a new version.
+# No manual DB migration needed — artex idempotently re-runs schema.sql on every start (with ADD COLUMN/CREATE
+# INDEX IF NOT EXISTS), so "restart equals migrate". Data (pgdata volume, ./data, ./skills) is not affected.
 set -euo pipefail
 cd "$(cd "$(dirname "$0")" && pwd)"
 
@@ -11,75 +11,235 @@ ok(){   printf '\033[32m[+]\033[0m %s\n' "$*"; }
 warn(){ printf '\033[33m[!]\033[0m %s\n' "$*"; }
 die(){  printf '\033[31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
 ask(){  local p="$1" d="${2:-}" a; read -rp "$p${d:+ [$d]}: " a; echo "${a:-$d}"; }
+rand(){ head -c 18 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 24; }
 
-# ── 선택: 저장소를 최신 코드로 동기화합니다(compose·스크립트·로컬 컴파일 소스가 모두 이걸로 갱신됩니다) ───────
+# ── Build identity: keep .env and the binary in step with the checkout ─────────
+BUILD_VERSION="dev"
+BUILD_REVISION=""
+
+# set_env replaces KEY=... in .env (or appends it) without touching other lines.
+set_env(){
+  local key="$1" value="$2" tmp
+  tmp="$(mktemp)"
+  awk -v k="$key" -v v="$value" '
+    $0 ~ "^" k "=" { print k "=" v; found=1; next }
+    { print }
+    END { if (!found) print k "=" v }
+  ' .env > "$tmp"
+  chmod --reference=.env "$tmp" 2>/dev/null || true
+  mv "$tmp" .env
+}
+
+# stamp_version records the commit the image is about to be built from. Without
+# it docker-compose.yml passes ARTEX_VERSION=dev and every local install reports
+# the same meaningless version in the UI and the startup banner.
+stamp_version(){
+  if ! command -v git >/dev/null 2>&1 || ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    warn "not a git working copy: leaving ARTEX_VERSION in .env unchanged"
+    return 0
+  fi
+  BUILD_VERSION="$(git describe --tags --always --dirty 2>/dev/null || git rev-parse --short HEAD)"
+  BUILD_REVISION="$(git rev-parse HEAD 2>/dev/null || true)"
+  if [ -f .env ]; then
+    set_env ARTEX_VERSION "$BUILD_VERSION"
+    [ -n "$BUILD_REVISION" ] && set_env ARTEX_REVISION "$BUILD_REVISION"
+  fi
+  ok "Build identity: ${BUILD_VERSION}${BUILD_REVISION:+ (${BUILD_REVISION:0:12})}"
+}
+
+# normalize_env rewrites a CRLF .env as LF. A Windows checkout with
+# core.autocrlf=true materializes CRLF, and every value then carries a trailing
+# \r: compose reports an empty required variable and PostgreSQL receives a
+# password with a stray CR.
+normalize_env(){
+  [ -f .env ] || return 0
+  grep -q $'\r' .env 2>/dev/null || return 0
+  sed -i.bak 's/\r$//' .env && rm -f .env.bak
+  ok ".env converted from CRLF to LF"
+}
+
+# ensure_runner_token fills ARTEX_RUNNER_TOKEN in .env once. The panel and the
+# runner authenticate the internal execution API with it; an empty value makes
+# the panel fail closed, so an existing .env gets one before the upgrade.
+ensure_runner_token(){
+  [ -f .env ] || return 0
+  grep -q '^ARTEX_RUNNER_TOKEN=[^[:space:]]' .env && return 0
+  set_env ARTEX_RUNNER_TOKEN "$(rand)"
+  ok "ARTEX_RUNNER_TOKEN generated"
+}
+
+# ── Optional: sync the repo to the latest code (compose/scripts/local build sources all update through it) ───────
 sync_repo(){
-  [ -d .git ] && command -v git >/dev/null 2>&1 || { warn "git 작업 사본이 아니라 git pull 을 건너뜁니다"; return; }
-  [ "$(ask '최신 코드를 받을까요 (git pull --ff-only)? (y/n)' y)" = y ] || return
-  if ! git pull --ff-only; then
-    warn "git pull 을 빨리 감기로 진행하지 못했습니다(로컬 변경이 있거나 브랜치가 갈라졌습니다). 직접 처리한 뒤 다시 시도하세요. 이번에는 현재 코드를 그대로 사용합니다"
-  fi
-}
-
-# ── ① Docker 업데이트 ───────────────────────────────
-update_docker(){
-  command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1 \
-    || die "docker / docker compose 를 찾을 수 없습니다. 먼저 ./install.sh 로 설치·배포하세요"
-  [ -f .env ] || die ".env 를 찾을 수 없습니다. 먼저 ./install.sh 로 최초 배포를 완료하세요"
-
-  # 선택: 지정한 버전 tag 로 업그레이드합니다(비워 두면 .env 의 ARTEX_TAG 를 따르고, 기본값은 latest 입니다)
-  local tag; tag="$(ask '대상 이미지 tag(엔터를 누르면 .env / latest 사용)' '')"
-  if [ -n "$tag" ]; then
-    if grep -q '^ARTEX_TAG=' .env; then
-      sed -i.bak "s|^ARTEX_TAG=.*|ARTEX_TAG=${tag}|" .env && rm -f .env.bak
-    else
-      printf '\nARTEX_TAG=%s\n' "$tag" >> .env
+  [ -d .git ] && command -v git >/dev/null 2>&1 || { warn "not a git working copy, skipping git pull"; return 0; }
+  if [ "$(ask 'Pull the latest code (git pull --ff-only)? (y/n)' y)" = y ]; then
+    if ! git pull --ff-only; then
+      # Continuing would rebuild the OLD tree and still print "Build complete":
+      # exactly the silent stale upgrade this script exists to prevent.
+      cat >&2 <<'RECOVER'
+[!] git pull could not fast-forward. This happens when the checkout has local
+    changes, or when it was cloned before the history rewrite of 2026-10-23.
+    Refusing to rebuild stale code. Recover, then rerun this script:
+      keep your changes:  git stash && git fetch origin && git reset --hard origin/main && git stash pop
+      discard them:       git fetch origin && git reset --hard origin/main
+RECOVER
+      die "aborting: nothing was rebuilt"
     fi
-    ok "ARTEX_TAG 를 ${tag} 로 설정했습니다"
   fi
-
-  # artex 만 건드립니다. postgres 는 16-alpine 로 고정이라 따라 올릴 필요가 없습니다(받아 봐야 대역폭 낭비이고,
-  # 메이저 버전이 바뀌면 호환성 위험도 있습니다). artex 는 depends_on postgres 를 선언하므로 서비스명을 붙여
-  # up 하면 pg 가 안 떠 있을 때 자동으로 띄우고, 이미 떠 있으면 그대로 두고 재구성하지 않습니다.
-  info "새 이미지를 받습니다(artex 만)…"
-  if ! docker compose pull artex; then
-    warn "이미지 ghcr.io/jiwoochris/artex-global 를 받지 못했습니다(지정한 tag 가 발행된 릴리스 태그인지, 네트워크가 되는지 확인하세요)"
-    die "이미지 업데이트에 실패했습니다. \"2) 로컬 업데이트(go 로 다시 컴파일)\" 로도 업데이트할 수 있습니다"
-  fi
-  info "재구성 후 시작합니다(artex 는 재시작 시 schema 를 자동으로 마이그레이션합니다)…"
-  docker compose up -d artex
-  ok "업데이트 완료 → http://localhost:8787"
-  info "로그 보기: docker compose logs -f artex"
-  info "오래된 이미지 정리(선택): docker image prune -f"
 }
 
-# ── ② 로컬 컴파일 업데이트 ──────────────────────────────
+# resolve_docker_sock picks and validates the host Docker API socket before the
+# images are rebuilt. Docker Engine uses /var/run/docker.sock; rootless Podman
+# exposes the same API under XDG_RUNTIME_DIR, so a hardcoded path cannot work
+# there (issue #742). persist_docker_sock records it in .env, and only the host
+# side is configurable: compose mounts it at the fixed in-container path the
+# runner dials.
+DOCKER_SOCK_RESOLVED=""
+DOCKER_ENGINE_PODMAN=0
+resolve_docker_sock(){
+  local sock="" engine=""
+  DOCKER_SOCK_RESOLVED=""
+  DOCKER_ENGINE_PODMAN=0
+  case "${DOCKER_HOST:-}" in
+    "") ;;
+    unix://*) sock="${DOCKER_HOST#unix://}" ;;
+    *) die "the sandbox runner needs a local Unix Docker socket, but DOCKER_HOST=${DOCKER_HOST} cannot be mounted into a container. Unset DOCKER_HOST or point it at a unix:// socket" ;;
+  esac
+
+  # The CLI has no .Server.Engine field; the platform name is where Docker and
+  # Podman identify themselves ("Docker Engine - Community", "Podman Engine").
+  # Detection also runs for an explicit DOCKER_HOST so the warning below covers
+  # the common Podman-compat setup.
+  engine="$(docker version --format '{{.Server.Platform.Name}}' 2>/dev/null || true)"
+  case "$engine" in
+    *[Pp]odman*) DOCKER_ENGINE_PODMAN=1 ;;
+  esac
+
+  # Podman advertises a Docker-compatible socket; ask it where its API socket
+  # actually is instead of assuming the Docker default.
+  if [ "$DOCKER_ENGINE_PODMAN" = 1 ] && [ -z "$sock" ]; then
+    if command -v podman >/dev/null 2>&1; then
+      sock="$(podman info --format '{{.Host.RemoteSocket.Path}}' 2>/dev/null || true)"
+    fi
+    [ -n "$sock" ] || sock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/podman/podman.sock"
+  fi
+  [ -n "$sock" ] || sock="/var/run/docker.sock"
+
+  # Docker Desktop on macOS publishes /var/run/docker.sock as a symlink into
+  # ~/.docker/run, so follow it (test -S and find -L) instead of refusing it.
+  if [ ! -S "$sock" ]; then
+    die "no Docker API socket at $sock; if the engine uses another path, set DOCKER_HOST=unix:///path/to.sock and rerun (issue #742)"
+  fi
+  if [ ! -r "$sock" ] || [ ! -w "$sock" ]; then
+    die "the Docker API socket $sock is not readable and writable by $(id -un); add that user to the engine's group or run a rootless engine"
+  fi
+  if find -L "$sock" -maxdepth 0 -perm -0002 2>/dev/null | grep -q .; then
+    die "the Docker API socket $sock is world-writable; run 'chmod o-w $sock' and rerun"
+  fi
+  DOCKER_SOCK_RESOLVED="$sock"
+  if [ "$DOCKER_ENGINE_PODMAN" = 1 ]; then
+    warn "Podman detected: the API socket is supported, but task networking, cgroup limits and port publishing are not verified yet (#742); run one task and report what breaks"
+  fi
+}
+
+# persist_docker_sock records the resolved socket in .env. The default path is
+# left implicit so existing .env files and installations do not change.
+persist_docker_sock(){
+  if [ -z "$DOCKER_SOCK_RESOLVED" ] || [ ! -f .env ]; then
+    return 0
+  fi
+  if [ "$DOCKER_SOCK_RESOLVED" = "/var/run/docker.sock" ]; then
+    return 0
+  fi
+  set_env ARTEX_DOCKER_SOCK "$DOCKER_SOCK_RESOLVED"
+  ok "Docker API socket: $DOCKER_SOCK_RESOLVED"
+}
+
+# ensure_docker_engine refuses a container engine the sandbox cannot use, before
+# the images are rebuilt, and resolves the socket the runner will mount.
+ensure_docker_engine(){
+  local info
+  if ! info="$(docker info 2>&1)"; then
+    warn "the Docker engine is not reachable:"
+    printf '%s\n' "$info" | sed 's/^/      /' >&2
+    die "start Docker (or add your user to the docker group and log in again), then rerun this script"
+  fi
+  resolve_docker_sock
+}
+
+# ── Compose v2 detection (plugin or standalone v2 binary) ─────
+COMPOSE_CMD=()
+detect_compose(){
+  local ver
+  if docker compose version >/dev/null 2>&1; then
+    COMPOSE_CMD=(docker compose)
+    return 0
+  elif command -v docker-compose >/dev/null 2>&1; then
+    ver="$(docker-compose --version 2>/dev/null || true)"
+    if [[ "$ver" =~ version[[:space:]]+v?([2-9]|[1-9][0-9]+)\. ]]; then
+      COMPOSE_CMD=(docker-compose)
+      return 0
+    fi
+  fi
+  return 1
+}
+
+# ── (1) Docker update ───────────────────────────────
+update_docker(){
+  command -v docker >/dev/null 2>&1 \
+    || die "docker not detected; install and deploy with ./install.sh first"
+  detect_compose \
+    || die "Compose v2 ('docker compose' plugin or standalone 'docker-compose' v2) not detected; install Docker Compose v2 and retry"
+  docker buildx version >/dev/null 2>&1 \
+    || die "docker buildx not detected; the image build needs it (see the Docker section of the README)"
+  [ -f .env ] || die ".env not found; run ./install.sh first to complete the initial deployment"
+
+  ensure_docker_engine
+  normalize_env
+  ensure_runner_token
+  persist_docker_sock
+  # Touch only artex and artex-runner: postgres is pinned to 16-alpine and does not
+  # need upgrading along (pulling it wastes bandwidth, and a major version bump
+  # risks compatibility). The worker and proxy images are built locally because the
+  # runner creates one container of each per task.
+  info "Building the panel and the sandbox images from this checkout…"
+  "${COMPOSE_CMD[@]}" build artex artex-runner
+  "${COMPOSE_CMD[@]}" --profile build-only build artex-worker artex-egress-proxy
+  info "Recreating artex and artex-runner (schema migrates automatically on restart)…"
+  "${COMPOSE_CMD[@]}" up -d artex artex-runner
+  ok "Update complete → http://localhost:8787"
+  info "View logs: ${COMPOSE_CMD[*]} logs -f artex"
+  info "Clean up old images (optional): docker image prune -f"
+}
+
+# ── (2) Local build update ──────────────────────────────
 update_local(){
-  command -v go >/dev/null 2>&1 || die "Go 를 찾을 수 없습니다(>=1.26): https://go.dev/dl/"
-  [ -f config.json ] || warn "config.json 을 찾을 수 없습니다. 최초 배포라면 ./install.sh 를 사용하세요"
+  command -v go >/dev/null 2>&1 || die "Go (>=1.26) not detected: https://go.dev/dl/"
+  [ -f config.json ] || warn "config.json not found — use ./install.sh instead for a first-time deployment"
   ok "Go: $(go version)"
+  LDFLAGS="-X main.version=${BUILD_VERSION}"
+  [ -n "${BUILD_REVISION}" ] && LDFLAGS="${LDFLAGS} -X main.revision=${BUILD_REVISION}"
 
   if command -v npm >/dev/null 2>&1; then
-    info "프런트엔드 정적 산출물을 다시 빌드합니다…"
-    ( cd web && npm ci && npm run build:static )
-    rm -rf server/webui/dist && cp -r web/out server/webui/dist
-    info "프런트엔드를 내장한 단일 바이너리를 다시 컴파일합니다…"
-    CGO_ENABLED=0 go build -tags embedui -trimpath -o artex ./cmd/artex
+    info "Rebuilding frontend static assets…"
+    ( cd web && npm ci --ignore-scripts && npm run build:static )
+    rm -rf server/webui/dist && mkdir -p server/webui && cp -r web/out server/webui/dist
+    info "Recompiling the embedded single binary (version ${BUILD_VERSION})…"
+    CGO_ENABLED=0 go build -tags embedui -trimpath -ldflags "${LDFLAGS}" -o artex ./cmd/artex
   else
-    warn "npm 을 찾을 수 없습니다. 프런트엔드를 내장하지 않은 백엔드만 컴파일합니다(프런트엔드는 npm run dev 로 따로 실행해야 합니다)"
-    CGO_ENABLED=0 go build -o artex ./cmd/artex
+    warn "npm not detected: building a backend **without the embedded frontend** (run the frontend separately with npm run dev)"
+    CGO_ENABLED=0 go build -ldflags "${LDFLAGS}" -o artex ./cmd/artex
   fi
-  ok "컴파일 완료 → ./artex"
-  warn "변경을 적용하려면 실행 중인 artex 프로세스를 재시작하세요(재시작 시 schema 를 자동으로 마이그레이션합니다)"
+  ok "Build complete → ./artex"
+  warn "Restart the running artex process to take effect (schema migrates automatically on restart)"
 }
 
 echo "=============================="
-echo "  ARTEX 업데이트"
-echo "  1) Docker 업데이트(새 이미지를 받아 재구성)"
-echo "  2) 로컬 업데이트(go 로 다시 컴파일)"
+echo "  ARTEX Update"
+echo "  1) Docker update (pull new image and rebuild)"
+echo "  2) Local update (rebuild with go)"
 echo "=============================="
-case "$(ask '선택' 1)" in
-  1) sync_repo; update_docker ;;
-  2) sync_repo; update_local ;;
-  *) die "잘못된 선택입니다" ;;
+case "$(ask 'Choose' 1)" in
+  1) sync_repo; stamp_version; update_docker ;;
+  2) sync_repo; stamp_version; update_local ;;
+  *) die "invalid choice" ;;
 esac

@@ -37,12 +37,13 @@ target AS (
        ))
   )
   JOIN context_tasks ctx ON ctx.task_id=ts.task_id
+  WHERE ` + declaredScopeFilter + `
 	UNION
 	SELECT a.id, a.type,
 	       COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
 	FROM assets a
 	JOIN exploration_anchors ea ON ea.asset_id=a.id
-	JOIN exploration_nodes en ON en.id=ea.node_id
+	JOIN exploration_nodes en ON en.id=ea.node_id AND en.kind='fact'
 	JOIN context_tasks ctx ON ctx.exploration_id=en.exploration_id
 ),
 tested AS (
@@ -53,14 +54,15 @@ tested AS (
 )`
 
 // scopeTargetCTE selects every asset that BELONGS to the current task's (and its
-// direct source tasks') declared scope — membership, not literal value: a
-// root_domain scope pulls in every subdomain / service / endpoint whose own
+// direct source tasks') operator-approved scope — membership, not literal value:
+// a root_domain scope pulls in every subdomain / service / endpoint whose own
 // root_domain column equals it; an ip/cidr scope pulls in assets whose ip OR
-// IP-literal host falls inside the net. $1 is the task id. Unlike contextCoverageCTE
-// it carries neither the fact-anchor union nor the tested set — it is pure "in
-// declared scope", independent of what has already been touched. Used by the
-// agent's list_assets so a query returns the task's relevant assets, not the
-// whole shared库.
+// IP-literal host falls inside the net. $1 is the task id. Agent/auto rows
+// (approved_by_operator=false) are coverage-only and never widen this read path.
+// Unlike contextCoverageCTE it carries neither the fact-anchor union nor the
+// tested set — it is pure "in declared scope", independent of what has already
+// been touched. Used by the agent's list_assets so a query returns the task's
+// relevant assets, not the whole shared store.
 const scopeTargetCTE = `
 context_tasks AS (
   SELECT t.id AS task_id
@@ -75,7 +77,7 @@ context_tasks AS (
 target AS (
   SELECT DISTINCT a.id
   FROM assets a
-  JOIN task_scope ts ON (
+  JOIN task_scope ts ON ts.approved_by_operator=true AND (
        (ts.kind='company'     AND a.company_id = ts.company_id)
     OR (ts.kind='root_domain' AND a.root_domain = ts.domain)
     OR (ts.kind='subdomain'   AND a.domain = ts.domain)
@@ -93,7 +95,8 @@ target AS (
 func (s *AssetStore) ListTaskScopeWithSources(taskID int64) ([]TaskScope, error) {
 	rows, err := s.db.Query(`WITH `+directTaskContextCTE+`
 SELECT ts.id, ts.task_id, ts.kind, COALESCE(ts.company_id,0), COALESCE(c.name,''), COALESCE(ts.domain,''),
-       COALESCE(ts.net::text,''), COALESCE(ts.value,''), ts.source, COALESCE(ts.reason,'')
+       COALESCE(ts.net::text,''), COALESCE(ts.value,''), ts.source, COALESCE(ts.reason,''), COALESCE(ts.expanded,false),
+       COALESCE(ts.approved_by_operator,false)
 FROM task_scope ts
 JOIN context_tasks ctx ON ctx.task_id=ts.task_id
 LEFT JOIN companies c ON c.id=ts.company_id
@@ -106,7 +109,7 @@ ORDER BY CASE WHEN ts.task_id=$1 THEN 0 ELSE 1 END, ts.id`, taskID)
 	for rows.Next() {
 		var scope TaskScope
 		var companyID int64
-		if err := rows.Scan(&scope.ID, &scope.TaskID, &scope.Kind, &companyID, &scope.CompanyName, &scope.Domain, &scope.Net, &scope.Value, &scope.Source, &scope.Reason); err != nil {
+		if err := rows.Scan(&scope.ID, &scope.TaskID, &scope.Kind, &companyID, &scope.CompanyName, &scope.Domain, &scope.Net, &scope.Value, &scope.Source, &scope.Reason, &scope.Expanded, &scope.ApprovedByOperator); err != nil {
 			return nil, err
 		}
 		if companyID > 0 {
@@ -118,8 +121,10 @@ ORDER BY CASE WHEN ts.task_id=$1 THEN 0 ELSE 1 END, ts.id`, taskID)
 }
 
 // TaskCoverageWithSources computes one coverage view over the union of the
-// current task and its direct sources: source scopes and anchored assets extend
-// the denominator, while fact anchors count as tested. No row is copied.
+// current task and its direct sources: source scopes and fact-anchored assets
+// extend the denominator, while fact anchors count as tested. Auto scope rows
+// count only under a declared domain or IP root (declaredScopeFilter), and an intent anchor
+// alone (insert_assets, asset_ids) no longer adds an asset. No row is copied.
 func (s *AssetStore) TaskCoverageWithSources(taskID int64) (*Coverage, error) {
 	cov := &Coverage{ByType: []CoverageByType{}}
 	_ = s.db.QueryRow(`WITH `+directTaskContextCTE+`

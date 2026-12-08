@@ -8,15 +8,16 @@ import (
 func TestInheritedActivityReadsRequireTerminalIntent(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
+		SkipPGUnavailable(t, err)
 	}
-	defer d.Close()
+	// Registered FIRST so it runs LAST, after the row cleanups below.
+	t.Cleanup(func() { d.Close() })
 
 	expID, err := d.CreateExploration("source activity boundary", "source activity boundary")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM explorations WHERE id=$1`, expID) })
+	t.Cleanup(func() { cleanupExec(t, d, `DELETE FROM explorations WHERE id=$1`, expID) })
 	store := d.Exploration(expID)
 	intentID, err := store.AddIntent(map[string]any{"summary": "source work"}, 1, nil, "planner")
 	if err != nil {
@@ -91,9 +92,10 @@ func TestInheritedActivityReadsRequireTerminalIntent(t *testing.T) {
 func TestExplorationDirectSourceReadView(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
+		SkipPGUnavailable(t, err)
 	}
-	defer d.Close()
+	// Registered FIRST so it runs LAST, after the row cleanups below.
+	t.Cleanup(func() { d.Close() })
 
 	grand, err := d.CreateTask("grand source", "grand goal", nil, 0, 0)
 	if err != nil {
@@ -112,9 +114,9 @@ func TestExplorationDirectSourceReadView(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_ = d.DeleteTask(current.ID)
-		_ = d.DeleteTask(source.ID)
-		_ = d.DeleteTask(grand.ID)
+		cleanupErr(t, "current task", d.DeleteTask(current.ID))
+		cleanupErr(t, "source task", d.DeleteTask(source.ID))
+		cleanupErr(t, "grand task", d.DeleteTask(grand.ID))
 	})
 
 	grandStore := d.Exploration(grand.ExplorationID)
@@ -313,9 +315,10 @@ func TestExplorationDirectSourceReadView(t *testing.T) {
 func TestTaskAssetContextUsesDirectSourceScopeAndAnchors(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
+		SkipPGUnavailable(t, err)
 	}
-	defer d.Close()
+	// Registered FIRST so it runs LAST, after the row cleanups below.
+	t.Cleanup(func() { d.Close() })
 
 	grand, err := d.CreateTask("grand assets", "grand goal", nil, 0, 0)
 	if err != nil {
@@ -351,10 +354,11 @@ func TestTaskAssetContextUsesDirectSourceScopeAndAnchors(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_ = d.DeleteTask(current.ID)
-		_ = d.DeleteTask(source.ID)
-		_ = d.DeleteTask(grand.ID)
-		_, _ = assets.DeleteByIDs([]int64{sourceTestedID, sourceUntestedID, sourceAnchoredOnlyID, grandID})
+		cleanupErr(t, "current task", d.DeleteTask(current.ID))
+		cleanupErr(t, "source task", d.DeleteTask(source.ID))
+		cleanupErr(t, "grand task", d.DeleteTask(grand.ID))
+		_, err := assets.DeleteByIDs([]int64{sourceTestedID, sourceUntestedID, sourceAnchoredOnlyID, grandID})
+		cleanupErr(t, "assets", err)
 	})
 	if _, err := assets.AddAgentScope(source.ID, "root_domain", sourceTestedDomain, "test", "agent"); err != nil {
 		t.Fatal(err)
@@ -427,5 +431,71 @@ func TestTaskAssetContextUsesDirectSourceScopeAndAnchors(t *testing.T) {
 	}
 	if !seenAnchoredOnly {
 		t.Fatalf("anchored-only source asset missing from coverage graph: %+v", graph.Nodes)
+	}
+}
+
+// TestListTaskScopeWithSourcesReportsApproval guards GET /api/tasks/{id}/scope:
+// the rows must carry approved_by_operator and expanded as stored, for the
+// task's own scope and for a direct source task's scope.
+func TestListTaskScopeWithSourcesReportsApproval(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		SkipPGUnavailable(t, err)
+	}
+	t.Cleanup(func() { d.Close() })
+
+	source, err := d.CreateTask("approval source", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := d.CreateTaskWithOptions("approval current", "goal", TaskCreateOptions{SourceTaskIDs: []int64{source.ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cleanupErr(t, "current task", d.DeleteTask(current.ID))
+		cleanupErr(t, "source task", d.DeleteTask(source.ID))
+	})
+	assets := d.Assets()
+	approved := fmt.Sprintf("approved-%d.invalid", current.ID)
+	coverage := fmt.Sprintf("coverage-%d.invalid", current.ID)
+	sourceApproved := fmt.Sprintf("source-approved-%d.invalid", source.ID)
+	if _, err := assets.AddOperatorScope(current.ID, "root_domain", approved, "operator"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := assets.AddAgentScope(current.ID, "root_domain", coverage, "agent", "agent"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := assets.AddOperatorScope(source.ID, "root_domain", sourceApproved, "operator"); err != nil {
+		t.Fatal(err)
+	}
+
+	got := map[string]TaskScope{}
+	scopes, err := assets.ListTaskScopeWithSources(current.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range scopes {
+		got[s.Domain] = s
+	}
+	for domain, want := range map[string]bool{approved: true, coverage: false, sourceApproved: true} {
+		s, ok := got[domain]
+		if !ok {
+			t.Fatalf("scope %s missing from %+v", domain, scopes)
+		}
+		if s.ApprovedByOperator != want {
+			t.Errorf("scope %s approved_by_operator = %v, want %v", domain, s.ApprovedByOperator, want)
+		}
+	}
+
+	// Same flags as the single-task listing for the task's own rows.
+	own, err := assets.ListTaskScope(current.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range own {
+		if g := got[s.Domain]; g.ApprovedByOperator != s.ApprovedByOperator || g.Expanded != s.Expanded {
+			t.Errorf("scope %s: with-sources %+v, single-task %+v", s.Domain, g, s)
+		}
 	}
 }

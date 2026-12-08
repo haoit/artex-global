@@ -1,76 +1,257 @@
 name: ci
-# 푸시와 PR 마다 빌드·정적 분석·테스트를 돌려, 한국어화 과정에서 생긴 회귀를
-# 머지 전에 잡는다. 릴리스 워크플로(release.yml)는 태그(v*)에서만 돌고 빌드·배포만
-# 하므로, 일상적인 변경을 검증하는 역할은 이 워크플로가 맡는다.
+
 on:
   push:
-    branches: ["**"]
+    branches: [main]
   pull_request:
-
-permissions:
-  contents: read
+  workflow_dispatch:
 
 jobs:
-  # 빌드·정적 분석·테스트를 데이터베이스 없이 돌린다. 기여자가 저장소를 clone 한 뒤
-  # PostgreSQL 없이 `go test ./...` 를 돌리는 환경을 그대로 재현한다. 데이터베이스가
-  # 있어야 하는 통합 테스트는 이 환경에서 t.Skipf 로 건너뛰므로(스킵은 통과로 집계된다),
-  # 빌드·go vet·DB 를 쓰지 않는 단위 테스트가 전부 green 이어야 한다. 이 조합만으로도
-  # 패키지 경계를 넘나드는 회귀(예: 한 패키지의 문구를 바꾸면서 다른 패키지의 테스트
-  # 단언을 깨뜨리는 경우)를 머지 전에 잡을 수 있다.
-  go:
+  # Which areas a pull request, or a push to main, changes. Each job below runs
+  # only for its area; a manual run, and any failure of this job, run every job.
+  changes:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      go: ${{ steps.filter.outputs.go }}
+      web: ${{ steps.filter.outputs.web }}
+      python: ${{ steps.filter.outputs.python }}
+      shell: ${{ steps.filter.outputs.shell }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: github.event_name == 'push'
         with:
-          go-version: "1.26"
-          cache: true
-      - name: go build
-        run: go build ./...
-      - name: go vet
-        run: go vet ./...
-      - name: go test (DB 없음 — 통합 테스트는 스킵)
-        run: go test ./... -count=1
+          fetch-depth: 2
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: filter
+        if: github.event_name != 'workflow_dispatch'
+        with:
+          predicate-quantifier: some-with-excludes
+          filters: |
+            go:
+              - '**'
+              - '!web/**'
+              - '!docs/**'
+              - '!extension/**'
+              - '!screenshots/**'
+              - '!scripts/benchmark/**'
+              - '!scripts/posture_check*'
+              - '!*.md'
+            web:
+              - 'web/**'
+              - '.github/**'
+            python:
+              - '**/*.py'
+              - 'scripts/benchmark/**'
+              - 'docs/examples/assessment-*.json'
+              - '.github/**'
+            # Added files too: a new top-level directory must appear in the bot summary.
+            shell:
+              - '**/*.sh'
+              - 'scripts/**'
+              - 'CHANGELOG.md'
+              - '.github/**'
+              - added: '**'
 
-  # 실제 PostgreSQL 이 있어야 도는 DB 통합 테스트(알림·증거·사용량 계량 등)를 맡는다.
-  # 위 go job 이 스킵하는 경로(알림 채널 검증, 증거 저장, llm_usage 계량 등)를 실제
-  # 데이터베이스로 강제해, DB 통합 경로에서만 드러나는 한국어화 회귀까지 머지 전에 잡는다.
-  #
-  # 상류의 테스트 하네스는 모든 패키지가 하나의 데이터베이스를 공유하고, 테이블을 한 번만
-  # 만들어 재사용하며, 패키지 실행 순서와 누적 데이터에 암묵적으로 의존하도록 설계되어
-  # 있어, 하나의 데이터베이스에 전체를 몰아 돌리면 서로 다른 방식으로 깨진다(누적 데이터
-  # 오염, 커넥션 teardown 경쟁, 리셋 시 교차 패키지 스키마 의존). 그래서 여기서는 패키지마다
-  # 자체 PostgreSQL 서비스를 띄워 "빈 데이터베이스 + 단일 패키지" 로 격리 실행한다. 각
-  # 패키지가 독립 job(matrix) 으로 돌아 서로의 데이터·커넥션·스키마에 닿지 않으므로 그 세
-  # 상충이 구조적으로 사라진다. db.Open 이 스키마를 자동 마이그레이션하며, llm_usage 처럼
-  # db.Open 이 만들지 않는 테이블은 각 테스트가 EnsureLLMUsageTable 로 스스로 보장한다.
-  go-db:
+  go:
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.changes.result != 'success' || needs.changes.outputs.go == 'true') }}
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        pkg: [agent, config, db, evidence, llmrec, server]
     services:
       postgres:
         image: postgres:16-alpine
         env:
           POSTGRES_USER: artex
-          POSTGRES_PASSWORD: artex
-          POSTGRES_DB: artex
+          POSTGRES_PASSWORD: testpass
+          POSTGRES_DB: artextest
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U artex -d artex"
+          --health-cmd "pg_isready -U artex"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+    env:
+      ARTEX_PG_DSN: postgres://artex:testpass@localhost:5432/artextest?sslmode=disable
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.26"
-          cache: true
-      - name: go test (DB 통합 · ${{ matrix.pkg }} 패키지 격리)
+          go-version-file: go.mod
+      - name: gofmt
+        run: |
+          files=$(gofmt -l $(git ls-files '*.go'))
+          if [ -n "$files" ]; then echo "gofmt required:"; echo "$files"; exit 1; fi
+      - run: go build ./...
+      - name: cross-compile the release targets
+        # release.yml builds darwin and windows binaries. A Linux-only build left
+        # a Linux-only syscall in a //go:build unix file, which broke the v0.7.1
+        # release after the tag was pushed.
+        run: |
+          GOOS=darwin  GOARCH=arm64 go build ./...
+          GOOS=darwin  GOARCH=amd64 go build ./...
+          GOOS=windows GOARCH=amd64 go build ./...
+      - run: go vet ./...
+      - name: root permission migration regressions
+        # These tests otherwise skip under the ordinary non-root Go test job.
+        run: |
+          root_test_dir=$(mktemp -d)
+          chmod 755 "$root_test_dir"
+          trap 'sudo rm -rf "$root_test_dir"' EXIT
+          go test -race -c -o "$root_test_dir/server.test" ./server
+          sudo env -u ARTEX_PG_DSN "$root_test_dir/server.test" -test.v \
+            -test.run 'Test(PermissionMigration|RunDir|ShareTask|ShareRun|ShareWith|TaskArchiveRestoreRunDirOwnership|PrepareExecPrivilege|IsolationSelf|LockDown)'
+      - name: online index scripts
+        # Apply and roll back scripts/sql on a database built here from
+        # db/schema.sql and db/migrations. The job-level artextest database
+        # never gets the schema (packages use suffixed databases), and cached
+        # test results mean no test database is guaranteed to exist.
         env:
-          ARTEX_PG_DSN: postgres://artex:artex@localhost:5432/artex?sslmode=disable
-        run: go test ./${{ matrix.pkg }}/ -count=1
+          SQL_DSN: postgres://artex:testpass@localhost:5432/artextest_sqlscripts?sslmode=disable
+        run: |
+          psql "$ARTEX_PG_DSN" -X -v ON_ERROR_STOP=1 -c 'CREATE DATABASE artextest_sqlscripts'
+          psql "$SQL_DSN" -X -q -v ON_ERROR_STOP=1 -f db/schema.sql
+          for f in db/migrations/*.sql; do psql "$SQL_DSN" -X -q -v ON_ERROR_STOP=1 -f "$f"; done
+          psql "$SQL_DSN" -X -v ON_ERROR_STOP=1 -f scripts/sql/20261115-task-query-indexes.sql
+          psql "$SQL_DSN" -X -v ON_ERROR_STOP=1 -f scripts/sql/20261115-task-query-indexes.rollback.sql
+      - name: go test -race
+        # -p 1: package test suites share the single postgres service; running
+        # them in parallel makes packages delete each other's rows (observed
+        # as rotating failures in the agent package). Serial package execution
+        # keeps the database state deterministic.
+        # traffic/hookvm runs without -race: its memory-budget test counts the
+        # race detector's own allocations.
+        run: go test -race -p 1 $(go list ./... | grep -v '/traffic/hookvm$')
+      - run: go test ./traffic/hookvm
+
+  # The go job above tests the version go.mod pins. A newer Go can break the
+  # suite without any change to this repository: Go 1.27's compress/flate
+  # started emitting a stored block for a 60-byte input, which made
+  # TestDecodeEvidenceBodyGzipQuoteFound fail on its own "fixture is not
+  # compressed" guard (#276). This job runs the same commands on the latest
+  # release so that drift shows up here rather than in a contributor's lap.
+  #
+  # Advisory on purpose (continue-on-error): a new toolchain release is not a
+  # change to this repository, and it must not block an unrelated merge the
+  # day it lands. Once the pinned floor is raised, drop continue-on-error and
+  # this becomes a required check.
+  go-stable:
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.changes.result != 'success' || needs.changes.outputs.go == 'true') }}
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: artex
+          POSTGRES_PASSWORD: testpass
+          POSTGRES_DB: artextest
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U artex"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      ARTEX_PG_DSN: postgres://artex:testpass@localhost:5432/artextest?sslmode=disable
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+      - name: toolchain in use
+        run: go version
+      - run: go build ./...
+      - run: go vet ./...
+      # Same -p 1 reason as the pinned job: packages share the one postgres
+      # service, so parallel package runs delete each other's rows.
+      - run: go test -p 1 ./...
+
+  govulncheck:
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.go == 'true') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      # The official action uses the Go version declared by go.mod and reports
+      # only vulnerabilities reachable from this module's packages.
+      - uses: golang/govulncheck-action@032d45514ae346b1db93c04b0c90b841c370344f # v1.1.0
+        with:
+          go-version-file: go.mod
+          go-package: ./...
+
+  shell:
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.changes.result != 'success' || needs.changes.outputs.shell == 'true') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # shellcheck is preinstalled on the ubuntu runners. -S warning: the scripts
+      # currently have only info-level notes (intentional A && B || C chains in
+      # update.sh, an unquoted glob in backup.sh's prune), so fail on warnings.
+      - run: shellcheck -S warning install.sh update.sh start.sh scripts/backup.sh scripts/verify.sh reset-password.sh scripts/extract-changelog-section.sh scripts/test-extract-changelog-section.sh .github/scripts/bot.sh scripts/test-bot-context.sh scripts/test-start-sh.sh
+      - run: bash scripts/test-extract-changelog-section.sh
+      # start.sh is the Docker ENTRYPOINT and runs under dash there, as /bin/sh does here.
+      - run: bash scripts/test-start-sh.sh
+      # The triage bot's repository summary must expose every top-level
+      # directory; a truncated file list once made it deny that docs/ and
+      # scripts/benchmark/ exist.
+      - run: bash scripts/test-bot-context.sh
+
+  web:
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.changes.result != 'success' || needs.changes.outputs.web == 'true') }}
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npx biome ci .
+      - run: npx tsc --noEmit
+      - run: npm run test:polling
+      - run: npm run test:replay
+      - run: npm run test:upload
+      - run: npm run test:traffic-stream
+      - run: npm run test:sse
+      - run: npm run test:auth
+      - run: npm run test:tamper-hooks
+      - run: npm run test:i18n
+      - run: npm run test:navigation
+      - run: npm run test:chat-filter
+      - run: npm run test:bash
+      - run: npm run test:openai-compatible
+      - run: npm run test:reducers
+      - run: npm run test:scope-approval
+      - run: npm run test:task-egress-view
+      - run: npm run test:activity-merge
+      - run: npm run test:chat-mentions
+      - run: npm run test:format
+      - run: npm run test:http-href
+      - run: npm run test:markdown
+      - run: npm run test:scroll-to-bottom
+      - run: npm run build:static
+
+  python:
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.changes.result != 'success' || needs.changes.outputs.python == 'true') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: python3 scripts/posture_check_test.py
+      - run: python3 -m unittest discover -s scripts -p 'test_assessment_waf_check.py' -v
+      - run: python3 -m unittest discover -s scripts/benchmark -p 'test_*.py' -v

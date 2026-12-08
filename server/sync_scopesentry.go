@@ -13,41 +13,19 @@ import (
 	"github.com/Autumn-27/artex/mcphttp"
 )
 
-// 자산 동기화(ScopeSentry 데이터 소스).
+// Asset sync (ScopeSentry data source).
 //
-// ScopeSentry 는 ASM 자산 측량 플랫폼으로, MCP 인터페이스를 통해 [프로젝트]/[작업] 두 차원으로
-// 서브도메인·웹 애플리케이션·서비스 등의 자산을 가져와 ARTEX 의 회사 + 자산 모델로 매핑한다.
-// 데이터 소스 자체는 "ScopeSentry" 라는 이름의 http 전송 MCP 행이다(url + X-API-Key 헤더를 mcp_servers 에 저장).
+// ScopeSentry is an ASM asset-mapping platform; through its MCP interface we pull
+// subdomains, web applications, services and other assets along two dimensions — project
+// and task — and map them onto ARTEX's company + asset model. The data source itself is an http-transport MCP row named "ScopeSentry" (url + X-API-Key header stored in mcp_servers).
 //
-// 에이전트 도구 계층과 달리, 여기서는 mcphttp.Client.Call 로 MCP 도구를 직접 호출해 원본 JSON 을 받고,
-// AskUser 권한 팝업을 띄우지 않는다(백그라운드 일괄 동기화).
+// Unlike the agent tool layer, this uses mcphttp.Client.Call to call MCP tools directly
+// and take the raw JSON, without triggering the AskUser permission popup (background batch sync).
 
 const (
 	scopeSentryMCPName = "ScopeSentry"
-	syncMaxPerType     = 5000 // 단일 대상·단일 유형당 저장 보호 상한
+	syncMaxPerType     = 5000 // per-target per-type ingestion guard cap
 	syncDefaultPage    = 100
-)
-
-// 사용자 노출 메시지(writeErr 응답 + 동기화 결과 warnings/errors JSON). 식별자·enum·MCP 도구명·
-// JSON 필드명(dimension·targets 등)은 원문 그대로 두고, 중국어 문구만 한국어로 옮긴다(BRIEF F3 방침).
-// UI(web/messages/ko.json 의 sync 네임스페이스)와 "데이터 소스" 표기를 맞춘다.
-const (
-	errSSDataSourceMissingFmt = "데이터 소스 %s 가 없습니다. 먼저 생성해 주세요"
-	errSSDataSourceNoURLFmt   = "데이터 소스 %s 에 URL 이 설정되지 않았습니다. 먼저 설정해 주세요"
-	errSSListProjectsPrefix   = "list_projects_data 호출에 실패했습니다: "
-	errSSParseProjectsPrefix  = "프로젝트 목록을 해석하지 못했습니다: "
-	errSSListTasksPrefix      = "list_tasks 호출에 실패했습니다: "
-	errSSParseTasksPrefix     = "작업 목록을 해석하지 못했습니다: "
-	errSSDimension            = "dimension 값은 project 또는 task 중 하나여야 합니다"
-	errSSTargetsEmpty         = "targets 항목은 비워 둘 수 없습니다"
-	warnSSProjectMetaFmt      = "프로젝트 %s 의 상세 정보를 가져오지 못했습니다: %v"
-	warnSSCompanyCreateFmt    = "회사 %s 생성에 실패했습니다: %v"
-	warnSSUnknownAssetPrefix  = "알 수 없는 자산 유형이라 건너뛰었습니다: "
-	errSSFetchFmt             = "%s(%s) 자산을 가져오지 못했습니다: %v"
-	warnSSTruncatedFmt        = "%s(%s) 가 %d 건 상한에 도달해 잘렸습니다"
-	errSSParseSubdomainPrefix = "subdomain 응답을 해석하지 못했습니다: "
-	errSSParseAppPrefix       = "app 응답을 해석하지 못했습니다: "
-	errSSParseServicePrefix   = "service 응답을 해석하지 못했습니다: "
 )
 
 // findMCPByName returns the MCP server row with the given name, or nil.
@@ -72,12 +50,12 @@ func (s *Server) scopeSentryClient(ctx context.Context) (*mcphttp.Client, error)
 		return nil, err
 	}
 	if m == nil {
-		return nil, fmt.Errorf(trMsg(errSSDataSourceMissingFmt), scopeSentryMCPName)
+		return nil, fmt.Errorf("data source %s does not exist; create it first", scopeSentryMCPName)
 	}
 	if m.URL == "" {
-		return nil, fmt.Errorf(trMsg(errSSDataSourceNoURLFmt), scopeSentryMCPName)
+		return nil, fmt.Errorf("data source %s has no URL configured; configure it first", scopeSentryMCPName)
 	}
-	return mcphttp.New(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure)
+	return mcphttp.New(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure, m.TimeoutSeconds)
 }
 
 // envHasValue reports whether the env/header map has any non-empty value
@@ -124,7 +102,7 @@ func (s *Server) syncSSStatus(w http.ResponseWriter, r *http.Request) {
 	if configured && m.Enabled {
 		ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 		defer cancel()
-		if cl, cerr := mcphttp.New(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure); cerr == nil {
+		if cl, cerr := mcphttp.New(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure, m.TimeoutSeconds); cerr == nil {
 			if _, terr := cl.Tools(ctx); terr == nil {
 				resp["reachable"] = true
 			}
@@ -146,7 +124,7 @@ func (s *Server) syncSSDatasource(w http.ResponseWriter, r *http.Request) {
 		URL    string `json:"url"`
 		APIKey string `json:"api_key"`
 	}
-	_ = decode(r, &body) // empty body = just create the placeholder
+	_ = decode(w, r, &body) // empty body = just create the placeholder
 	body.URL = strings.TrimSpace(body.URL)
 	body.APIKey = strings.TrimSpace(body.APIKey)
 
@@ -207,7 +185,7 @@ func (s *Server) syncSSProjects(w http.ResponseWriter, r *http.Request) {
 	}
 	text, err := cl.Call(ctx, "list_projects_data", args)
 	if err != nil {
-		writeErr(w, 502, errSSListProjectsPrefix+err.Error())
+		writeErr(w, 502, "list_projects_data failed: "+err.Error())
 		return
 	}
 	// {result:{All:[{id,name,logo,AssetCount,tag}], <tag>:[...]}, tag:{...}}
@@ -216,7 +194,7 @@ func (s *Server) syncSSProjects(w http.ResponseWriter, r *http.Request) {
 		Tag    map[string]int             `json:"tag"`
 	}
 	if err := json.Unmarshal([]byte(text), &env); err != nil {
-		writeErr(w, 502, errSSParseProjectsPrefix+err.Error())
+		writeErr(w, 502, "failed to parse the project list: "+err.Error())
 		return
 	}
 	projects := json.RawMessage("[]")
@@ -250,14 +228,14 @@ func (s *Server) syncSSTasks(w http.ResponseWriter, r *http.Request) {
 	}
 	text, err := cl.Call(ctx, "list_tasks", args)
 	if err != nil {
-		writeErr(w, 502, errSSListTasksPrefix+err.Error())
+		writeErr(w, 502, "list_tasks failed: "+err.Error())
 		return
 	}
 	var env struct {
 		List json.RawMessage `json:"list"`
 	}
 	if err := json.Unmarshal([]byte(text), &env); err != nil {
-		writeErr(w, 502, errSSParseTasksPrefix+err.Error())
+		writeErr(w, 502, "failed to parse the task list: "+err.Error())
 		return
 	}
 	tasks := env.List
@@ -288,16 +266,16 @@ func (s *Server) syncSSRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req ssSyncReq
-	if err := decode(r, &req); err != nil {
+	if err := decode(w, r, &req); err != nil {
 		writeErr(w, 400, "invalid JSON: "+err.Error())
 		return
 	}
 	if req.Dimension != "project" && req.Dimension != "task" {
-		writeErr(w, 400, errSSDimension)
+		writeErr(w, 400, "dimension must be project or task")
 		return
 	}
 	if len(req.Targets) == 0 {
-		writeErr(w, 400, errSSTargetsEmpty)
+		writeErr(w, 400, "targets cannot be empty")
 		return
 	}
 	if len(req.AssetTypes) == 0 {
@@ -330,16 +308,18 @@ func (s *Server) syncSSRun(w http.ResponseWriter, r *http.Request) {
 			if req.CreateCompany {
 				name, roots, perr := s.ssProjectMeta(ctx, cl, target)
 				if perr != nil {
-					warnings = append(warnings, fmt.Sprintf(warnSSProjectMetaFmt, target, perr))
+					warnings = append(warnings, fmt.Sprintf("failed to fetch details of project %s: %v", target, perr))
 				} else if name != "" {
 					cid, cerr := cs.UpsertByName(name)
 					if cerr != nil {
-						warnings = append(warnings, fmt.Sprintf(warnSSCompanyCreateFmt, name, cerr))
+						warnings = append(warnings, fmt.Sprintf("failed to create company %s: %v", name, cerr))
 					} else {
 						companies = append(companies, name)
 						madeCompany = true
 						if len(roots) > 0 {
-							cs.AddScope(cid, roots, "scopesentry:"+name)
+							// Imported from ScopeSentry, not entered by the operator:
+							// attributes assets but grants no sandbox egress.
+							cs.AddScope(cid, roots, "scopesentry:"+name, false)
 						}
 					}
 				}
@@ -351,16 +331,16 @@ func (s *Server) syncSSRun(w http.ResponseWriter, r *http.Request) {
 		for _, at := range req.AssetTypes {
 			ssType, ok := map[string]string{"subdomain": "subdomain", "service": "asset", "app": "app"}[at]
 			if !ok {
-				warnings = append(warnings, warnSSUnknownAssetPrefix+at)
+				warnings = append(warnings, "unknown asset type, skipped: "+at)
 				continue
 			}
 			items, truncated, ferr := s.ssPageAll(ctx, cl, ssType, filter, pageSize)
 			if ferr != nil {
-				errs = append(errs, fmt.Sprintf(trMsg(errSSFetchFmt), at, target, ferr))
+				errs = append(errs, fmt.Sprintf("%s(%s) fetch failed: %v", at, target, ferr))
 				continue
 			}
 			if truncated {
-				warnings = append(warnings, fmt.Sprintf(warnSSTruncatedFmt, at, target, syncMaxPerType))
+				warnings = append(warnings, fmt.Sprintf("%s(%s) hit the %d-entry cap, truncated", at, target, syncMaxPerType))
 			}
 			for _, raw := range items {
 				if e := s.ssIngest(as, at, raw, synced); e != "" {
@@ -398,7 +378,7 @@ func (s *Server) ssProjectMeta(ctx context.Context, cl *mcphttp.Client, projectI
 	if err := json.Unmarshal([]byte(text), &p); err != nil {
 		return "", nil, err
 	}
-	for _, line := range strings.Split(p.Target, "\n") {
+	for line := range strings.SplitSeq(p.Target, "\n") {
 		if t := strings.TrimSpace(line); t != "" {
 			roots = append(roots, t)
 		}
@@ -453,7 +433,7 @@ func (s *Server) ssIngest(as *db.AssetStore, assetType string, raw json.RawMessa
 			IP    []string `json:"ip"`
 		}
 		if err := json.Unmarshal(raw, &it); err != nil {
-			return errSSParseSubdomainPrefix + err.Error()
+			return "subdomain parse failed: " + err.Error()
 		}
 		if it.Host == "" {
 			return ""
@@ -477,7 +457,7 @@ func (s *Server) ssIngest(as *db.AssetStore, assetType string, raw json.RawMessa
 			ICP         string `json:"icp"`
 		}
 		if err := json.Unmarshal(raw, &it); err != nil {
-			return errSSParseAppPrefix + err.Error()
+			return "app parse failed: " + err.Error()
 		}
 		if it.Name == "" {
 			return ""
@@ -499,7 +479,7 @@ func (s *Server) ssIngest(as *db.AssetStore, assetType string, raw json.RawMessa
 			Icon     string   `json:"icon"`
 		}
 		if err := json.Unmarshal(raw, &it); err != nil {
-			return errSSParseServicePrefix + err.Error()
+			return "service parse failed: " + err.Error()
 		}
 		if it.Service == "http" || it.URL != "" {
 			if it.URL == "" {

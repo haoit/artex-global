@@ -16,20 +16,8 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/evidence"
+	"github.com/Autumn-27/artex/server/perm"
 	actool "github.com/Autumn-27/norma/tool"
-)
-
-// 사용자 노출 HTTP 에러 응답 문구. 아래 네 문구는 HTTP 핸들러(findingTrafficAccess·
-// bindFindingTraffic·editFindingTraffic)에서만 반환되고 에이전트 도구 경로
-// (toolGetFindingTraffic)에는 닿지 않으므로 한국어로 번역한다. 반대로
-// readEvidencePreview 의 errors.New(offset/length 검증)·이진 본문 플레이스홀더와
-// roTool("get_finding_traffic") 도구 설명은 에이전트가 읽는 두뇌 입력이라 원문을
-// 보존한다(각 지점 주석 참조, F16 두뇌 경계 계열).
-const (
-	errFindingTrafficInheritedReadonly  = "상속된 취약점은 읽기 전용이라 출처 작업에서 수정해야 합니다"
-	errFindingTrafficSelectRequired     = "트래픽을 선택하세요"
-	errFindingTrafficVersionRequired    = "version 과 유효한 요청 본문은 필수입니다"
-	errFindingTrafficBindingIDsRequired = "binding_ids 는 필수입니다"
 )
 
 func (s *Server) evidenceStore() *evidence.Store {
@@ -92,15 +80,15 @@ WHERE key=$1 AND system AND NOT(COALESCE(schema->'properties','{}'::jsonb) ? $2)
 	_ = s.m.pg.SetSetting(flag, "true")
 }
 
-func (s *Server) registerFindingTraffic(mux *http.ServeMux) {
+func (s *Server) registerFindingTraffic(mux *apiMux) {
 	base := "/api/exploration/findings/{id}/traffic"
-	mux.HandleFunc("GET "+base, s.getFindingTraffic)
-	mux.HandleFunc("POST "+base, s.bindFindingTraffic)
-	mux.HandleFunc("PATCH "+base+"/{binding_id}", s.editFindingTraffic)
-	mux.HandleFunc("DELETE "+base+"/{binding_id}", s.editFindingTraffic)
-	mux.HandleFunc("PUT "+base+"/order", s.editFindingTraffic)
-	mux.HandleFunc("GET "+base+"/{binding_id}", s.getFindingTrafficDetail)
-	mux.HandleFunc("GET "+base+"/{binding_id}/body", s.getFindingTrafficBody)
+	s.handle(mux, "GET "+base, perm.Authenticated, s.getFindingTraffic)
+	s.handle(mux, "POST "+base, perm.Authenticated, s.bindFindingTraffic)
+	s.handle(mux, "PATCH "+base+"/{binding_id}", perm.Authenticated, s.editFindingTraffic)
+	s.handle(mux, "DELETE "+base+"/{binding_id}", perm.Authenticated, s.editFindingTraffic)
+	s.handle(mux, "PUT "+base+"/order", perm.Authenticated, s.editFindingTraffic)
+	s.handle(mux, "GET "+base+"/{binding_id}", perm.Authenticated, s.getFindingTrafficDetail)
+	s.handle(mux, "GET "+base+"/{binding_id}/body", perm.Authenticated, s.getFindingTrafficBody)
 }
 
 func evidenceError(w http.ResponseWriter, err error) {
@@ -141,7 +129,7 @@ func (s *Server) findingTrafficAccess(w http.ResponseWriter, r *http.Request, wr
 			return 0, false
 		}
 		if write && inherited {
-			writeErr(w, 403, errFindingTrafficInheritedReadonly)
+			writeErr(w, 403, "inherited findings are read-only; modify them in the source task")
 			return 0, false
 		}
 	}
@@ -184,7 +172,7 @@ func (s *Server) bindFindingTraffic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(body.Refs) == 0 {
-		writeErr(w, 400, errFindingTrafficSelectRequired)
+		writeErr(w, 400, "no traffic selected")
 		return
 	}
 	out, err := s.evidenceStore().Bind(r.Context(), id, body.Refs)
@@ -207,14 +195,14 @@ func (s *Server) editFindingTraffic(w http.ResponseWriter, r *http.Request) {
 		Order   []string `json:"binding_ids"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil || body.Version == nil {
-		writeErr(w, 400, errFindingTrafficVersionRequired)
+		writeErr(w, 400, "version and a valid request body are required")
 		return
 	}
 	var order []int64
 	bindingID := int64(0)
 	if r.Method == http.MethodPut {
 		if body.Order == nil {
-			writeErr(w, 400, errFindingTrafficBindingIDsRequired)
+			writeErr(w, 400, "binding_ids is required")
 			return
 		}
 		order = []int64{}
@@ -251,13 +239,9 @@ type evidencePreview struct {
 	Binary     bool   `json:"binary"`
 }
 
-// readEvidencePreview 는 HTTP 핸들러와 에이전트 도구(toolGetFindingTraffic)가 함께
-// 쓰는 공유 헬퍼다. 아래 두 errors.New 와 이진 본문 플레이스홀더(Content)는 에이전트
-// 도구 결과(actool.Errorf·body 콘텐츠)로 되먹여져 두뇌 입력이 되므로, 성능 드리프트를
-// 피하려고 중국어 원문을 보존한다(F16 두뇌 경계 계열 — 표시/입력 분리는 별도 결정 대기).
 func readEvidencePreview(store *evidence.Store, snapshot db.TrafficEvidenceSnapshot, side string, offset, length int64) (out evidencePreview, err error) {
 	if offset < 0 || length < 0 {
-		return out, errors.New("offset / length 不能为负数")
+		return out, errors.New("offset / length must not be negative")
 	}
 	if length == 0 || length > 8192 {
 		length = 8192
@@ -268,7 +252,7 @@ func readEvidencePreview(store *evidence.Store, snapshot db.TrafficEvidenceSnaps
 	}
 	defer f.Close()
 	if offset > total {
-		return out, errors.New("offset 超出正文长度")
+		return out, errors.New("offset exceeds the body length")
 	}
 	if _, err = f.Seek(offset, io.SeekStart); err != nil {
 		return out, err
@@ -291,9 +275,9 @@ func readEvidencePreview(store *evidence.Store, snapshot db.TrafficEvidenceSnaps
 	out = evidencePreview{Offset: offset, Total: total, NextOffset: offset + int64(len(raw)), Truncated: offset+int64(len(raw)) < total,
 		Binary: bytes.IndexByte(raw, 0) >= 0 || (offset == 0 && !utf8.Valid(raw))}
 	if out.Binary {
-		out.Content = fmt.Sprintf("[二进制正文，%d 字节；请下载查看]", total)
+		out.Content = fmt.Sprintf("[binary body, %d bytes; download to view]", total)
 	} else {
-		out.Content = string(bytes.ToValidUTF8(raw, []byte("�")))
+		out.Content = string(bytes.ToValidUTF8(raw, []byte("")))
 	}
 	return out, nil
 }
@@ -383,8 +367,8 @@ func (s *Server) getFindingTrafficBody(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) toolGetFindingTraffic() actool.CoreTool {
-	return roTool("get_finding_traffic", "读取漏洞已绑定的真实流量证据，不依赖捕获开关。finding_id 使用 report_finding JSON 返回的独立漏洞记录 ID（不是第一行的探索节点 ID）。先不传 binding_id 获取清单及 version；空清单是正常情况，TCP 等非 HTTP 漏洞或未采集时仍可依据文字/命令证据编写报告，不强制绑定。有绑定时按 binding_id、side(request/response)、offset 分段读取正文。写报告时将读取的 version 作为 evidence_version 传给 update_finding_report，后者 finding_id 仍使用探索节点 ID。",
-		objSchema(map[string]any{"finding_id": strParam("独立漏洞记录 ID"), "binding_id": strParam("清单里的绑定 ID，省略则返回清单"), "side": strParam("request 或 response，默认 response"), "offset": map[string]any{"type": "integer"}, "length": map[string]any{"type": "integer"}}, "finding_id"),
+	return roTool("get_finding_traffic", "Read the real traffic evidence already bound to a finding; does not depend on the capture switch. finding_id is the standalone finding record ID returned by report_finding JSON (not the exploration node ID on the first line). First call without binding_id to get the list and its version; an empty list is normal — for non-HTTP findings such as TCP, or when nothing was captured, reports can still be written from text/command evidence and binding is not mandatory. When bindings exist, read the body in segments by binding_id, side (request/response), and offset. When writing the report, pass the version you read as evidence_version to update_finding_report, whose finding_id is still the exploration node ID.",
+		objSchema(map[string]any{"finding_id": strParam("standalone finding record ID"), "binding_id": strParam("binding ID from the list; omit to return the list"), "side": strParam("request or response, default response"), "offset": map[string]any{"type": "integer"}, "length": map[string]any{"type": "integer"}}, "finding_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				FindingID      json.RawMessage `json:"finding_id"`

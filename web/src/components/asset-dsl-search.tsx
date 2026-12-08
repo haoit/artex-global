@@ -3,66 +3,185 @@
 import * as React from "react";
 
 import { SearchIcon } from "lucide-react";
-import { useTranslations } from "next-intl";
 
 import { Input } from "@/components/ui/input";
+import { t } from "@/i18n";
 import { cn } from "@/lib/utils";
 
 // ── DSL autocomplete ──────────────────────────────────────────────────────────
-// Shared by the global asset view (/function/assets) and the per-task 测试资产
-// search, so both search boxes behave and look identical. Field/operator/logic
-// descriptions are translation keys (namespace "assetSearch") resolved at render.
+// Shared by the global asset view (/function/assets) and the per-task test assets
+// search, so both search boxes behave and look identical.
 
-const STR_OPS = [
-  { op: "=", descKey: "op.fuzzy" },
-  { op: "==", descKey: "op.exact" },
-  { op: "!=", descKey: "op.exclude" },
-];
-const EXACT_OPS = [
-  { op: "==", descKey: "op.exact" },
-  { op: "!=", descKey: "op.exclude" },
-];
-const NUM_OPS = [
-  { op: "==", descKey: "op.eq" },
-  { op: "!=", descKey: "op.ne" },
-  { op: ">", descKey: "op.gt" },
-  { op: ">=", descKey: "op.gte" },
-  { op: "<", descKey: "op.lt" },
-  { op: "<=", descKey: "op.lte" },
-];
-const EQ_OPS = [{ op: "==", descKey: "op.eq" }];
-
-const DSL_FIELDS: { name: string; descKey: string; ops: { op: string; descKey: string }[] }[] = [
-  { name: "domain", descKey: "field.domain", ops: STR_OPS },
-  { name: "ip", descKey: "field.ip", ops: STR_OPS },
-  { name: "url", descKey: "field.url", ops: STR_OPS },
-  { name: "root_domain", descKey: "field.root_domain", ops: STR_OPS },
-  { name: "page_title", descKey: "field.page_title", ops: STR_OPS },
-  { name: "icp", descKey: "field.icp", ops: STR_OPS },
-  { name: "service_name", descKey: "field.service_name", ops: STR_OPS },
-  { name: "app_name", descKey: "field.app_name", ops: STR_OPS },
-  { name: "bundle_id", descKey: "field.bundle_id", ops: STR_OPS },
-  { name: "category", descKey: "field.category", ops: STR_OPS },
-  { name: "app_icp", descKey: "field.app_icp", ops: STR_OPS },
-  { name: "method", descKey: "field.method", ops: EXACT_OPS },
-  { name: "service_type", descKey: "field.service_type", ops: EXACT_OPS },
-  { name: "record_type", descKey: "field.record_type", ops: EXACT_OPS },
-  { name: "technology", descKey: "field.technology", ops: STR_OPS },
-  { name: "port", descKey: "field.port", ops: NUM_OPS },
-  { name: "status_code", descKey: "field.status_code", ops: NUM_OPS },
-  { name: "company_id", descKey: "field.company_id", ops: EQ_OPS },
-  { name: "task_id", descKey: "field.task_id", ops: EQ_OPS },
+const DSL_FIELDS: { name: string; desc: string; ops: { op: string; desc: string }[] }[] = [
+  {
+    name: "domain",
+    desc: t("Domain (root domain/subdomain/service domain)"),
+    ops: [
+      { op: "=", desc: t("fuzzy match") },
+      { op: "==", desc: t("exact match") },
+      { op: "!=", desc: t("exclude") },
+    ],
+  },
+  {
+    name: "ip",
+    desc: t("IPv4/IPv6 address"),
+    ops: [
+      { op: "=", desc: t("fuzzy match") },
+      { op: "==", desc: t("exact match") },
+      { op: "!=", desc: t("exclude") },
+    ],
+  },
+  {
+    name: "url",
+    desc: t("Full URL (service/endpoint)"),
+    ops: [
+      { op: "=", desc: t("fuzzy match") },
+      { op: "==", desc: t("exact match") },
+      { op: "!=", desc: t("exclude") },
+    ],
+  },
+  {
+    name: "root_domain",
+    desc: t("Root domain"),
+    ops: [
+      { op: "=", desc: t("fuzzy match") },
+      { op: "==", desc: t("exact match") },
+      { op: "!=", desc: t("exclude") },
+    ],
+  },
+  {
+    name: "page_title",
+    desc: t("Page title (HTTP service)"),
+    ops: [
+      { op: "=", desc: t("fuzzy match") },
+      { op: "==", desc: t("exact match") },
+      { op: "!=", desc: t("exclude") },
+    ],
+  },
+  {
+    name: "icp",
+    desc: t("ICP filing number"),
+    ops: [
+      { op: "=", desc: t("fuzzy match") },
+      { op: "==", desc: t("exact match") },
+      { op: "!=", desc: t("exclude") },
+    ],
+  },
+  {
+    name: "service_name",
+    desc: t("Service name (non-HTTP service)"),
+    ops: [
+      { op: "=", desc: t("fuzzy match") },
+      { op: "==", desc: t("exact match") },
+      { op: "!=", desc: t("exclude") },
+    ],
+  },
+  {
+    name: "app_name",
+    desc: t("App name"),
+    ops: [
+      { op: "=", desc: t("fuzzy match") },
+      { op: "==", desc: t("exact match") },
+      { op: "!=", desc: t("exclude") },
+    ],
+  },
+  {
+    name: "bundle_id",
+    desc: t("App Bundle ID"),
+    ops: [
+      { op: "=", desc: t("fuzzy match") },
+      { op: "==", desc: t("exact match") },
+      { op: "!=", desc: t("exclude") },
+    ],
+  },
+  {
+    name: "category",
+    desc: t("App category"),
+    ops: [
+      { op: "=", desc: t("fuzzy match") },
+      { op: "==", desc: t("exact match") },
+      { op: "!=", desc: t("exclude") },
+    ],
+  },
+  {
+    name: "app_icp",
+    desc: t("App ICP filing"),
+    ops: [
+      { op: "=", desc: t("fuzzy match") },
+      { op: "==", desc: t("exact match") },
+      { op: "!=", desc: t("exclude") },
+    ],
+  },
+  {
+    name: "method",
+    desc: t("HTTP method GET/POST/PUT/…"),
+    ops: [
+      { op: "==", desc: t("exact match") },
+      { op: "!=", desc: t("exclude") },
+    ],
+  },
+  {
+    name: "service_type",
+    desc: t("Service type: http | other"),
+    ops: [
+      { op: "==", desc: t("exact match") },
+      { op: "!=", desc: t("exclude") },
+    ],
+  },
+  {
+    name: "record_type",
+    desc: t("DNS record type A/CNAME/MX/…"),
+    ops: [
+      { op: "==", desc: t("exact match") },
+      { op: "!=", desc: t("exclude") },
+    ],
+  },
+  {
+    name: "technology",
+    desc: t("Technology fingerprint (array field)"),
+    ops: [
+      { op: "=", desc: t("fuzzy match") },
+      { op: "==", desc: t("exact match") },
+      { op: "!=", desc: t("exclude") },
+    ],
+  },
+  {
+    name: "port",
+    desc: t("Port number (integer)"),
+    ops: [
+      { op: "==", desc: t("equals") },
+      { op: "!=", desc: t("not equals") },
+      { op: ">", desc: t("greater than") },
+      { op: ">=", desc: t("greater than or equal") },
+      { op: "<", desc: t("less than") },
+      { op: "<=", desc: t("less than or equal") },
+    ],
+  },
+  {
+    name: "status_code",
+    desc: t("HTTP status code (integer)"),
+    ops: [
+      { op: "==", desc: t("equals") },
+      { op: "!=", desc: t("not equals") },
+      { op: ">", desc: t("greater than") },
+      { op: ">=", desc: t("greater than or equal") },
+      { op: "<", desc: t("less than") },
+      { op: "<=", desc: t("less than or equal") },
+    ],
+  },
+  { name: "company_id", desc: t("Owning company ID (integer)"), ops: [{ op: "==", desc: t("equals") }] },
+  { name: "task_id", desc: t("Source task ID (integer)"), ops: [{ op: "==", desc: t("equals") }] },
 ];
 
 const LOGIC_OPS = [
-  { label: "AND", descKey: "logic.and" },
-  { label: "OR", descKey: "logic.or" },
+  { label: "AND", desc: t("AND (both conditions must match)") },
+  { label: "OR", desc: t("OR (either one matches)") },
 ];
 
 interface DslSuggestion {
   kind: "field" | "operator" | "logic";
   label: string;
-  descKey: string;
+  desc: string;
   replaceStart: number;
   replaceEnd: number;
   insertText: string;
@@ -81,10 +200,10 @@ function getDslSuggestions(text: string, cursor: number): DslSuggestion[] {
   // Complete known field name → suggest operators for that field
   const exactField = DSL_FIELDS.find((f) => f.name === currentToken.toLowerCase());
   if (exactField) {
-    return exactField.ops.map(({ op, descKey }) => ({
+    return exactField.ops.map(({ op, desc }) => ({
       kind: "operator",
       label: `${exactField.name}${op}`,
-      descKey,
+      desc,
       replaceStart: tokenStart,
       replaceEnd: cursor,
       insertText: `${exactField.name}${op}`,
@@ -97,10 +216,10 @@ function getDslSuggestions(text: string, cursor: number): DslSuggestion[] {
 
   // Current token is a prefix of AND/OR and follows a complete expression
   if (/^(a|an|and|o|or)$/i.test(currentToken) && afterExpression) {
-    return LOGIC_OPS.filter((l) => l.label.startsWith(currentToken.toUpperCase())).map(({ label, descKey }) => ({
+    return LOGIC_OPS.filter((l) => l.label.startsWith(currentToken.toUpperCase())).map(({ label, desc }) => ({
       kind: "logic",
       label,
-      descKey,
+      desc,
       replaceStart: tokenStart,
       replaceEnd: cursor,
       insertText: `${label} `,
@@ -109,10 +228,10 @@ function getDslSuggestions(text: string, cursor: number): DslSuggestion[] {
 
   // No current token, after a complete expression → suggest AND/OR
   if (!currentToken && afterExpression) {
-    return LOGIC_OPS.map(({ label, descKey }) => ({
+    return LOGIC_OPS.map(({ label, desc }) => ({
       kind: "logic",
       label,
-      descKey,
+      desc,
       replaceStart: cursor,
       replaceEnd: cursor,
       insertText: `${label} `,
@@ -124,7 +243,7 @@ function getDslSuggestions(text: string, cursor: number): DslSuggestion[] {
   return DSL_FIELDS.filter((f) => f.name.startsWith(prefix)).map((f) => ({
     kind: "field",
     label: f.name,
-    descKey: f.descKey,
+    desc: f.desc,
     replaceStart: tokenStart,
     replaceEnd: cursor,
     insertText: f.name,
@@ -143,7 +262,7 @@ const KIND_STYLE: Record<string, string> = {
 };
 
 // AssetDslSearch is the shared DSL search box: a monospace input with a
-// field/operator/logic autocomplete popover and a status line (result count /
+// field/operator/logic autocomplete popover and a status line ("found N" /
 // error / loading). Used by both the global asset view and the per-task view.
 export function AssetDslSearch({
   query,
@@ -158,7 +277,6 @@ export function AssetDslSearch({
   error: string;
   count?: number;
 }) {
-  const t = useTranslations("assetSearch");
   const inputRef = React.useRef<HTMLInputElement>(null);
   const [suggestions, setSuggestions] = React.useState<DslSuggestion[]>([]);
   const [selIdx, setSelIdx] = React.useState(0);
@@ -224,7 +342,7 @@ export function AssetDslSearch({
         <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
         <Input
           ref={inputRef}
-          placeholder={t("placeholder")}
+          placeholder={t("DSL search: {example}", { example: "domain=example AND status_code>=400" })}
           value={query}
           onChange={handleChange}
           onKeyDown={handleKeyDown}
@@ -250,7 +368,7 @@ export function AssetDslSearch({
                 }}
               >
                 <span className={cn("shrink-0 font-mono text-xs font-semibold", KIND_STYLE[s.kind])}>{s.label}</span>
-                <span className="text-xs text-muted-foreground">{t(s.descKey)}</span>
+                <span className="text-xs text-muted-foreground">{s.desc}</span>
               </button>
             ))}
           </div>
@@ -259,11 +377,11 @@ export function AssetDslSearch({
       {query.trim() && !open && (
         <p className="pl-1 text-[11px] text-muted-foreground">
           {loading ? (
-            t("loading")
+            t("Searching…")
           ) : error ? (
             <span className="text-destructive">{error}</span>
           ) : (
-            t("found", { count: count ?? 0 })
+            t("Found {count}", { count: count ?? 0 })
           )}
         </p>
       )}

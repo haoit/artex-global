@@ -1,26 +1,12 @@
 package server
 
 import (
-	"errors"
 	"fmt"
-	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
-)
-
-// 자산 가로채기 규칙 검증기(validateAssetInterceptRuleReq)가 돌려주는 사용자 노출
-// 오류 네 가지다. 호출처는 전역 규칙 CRUD 핸들러(assetInterceptCreateRule·
-// assetInterceptUpdateRule)와 작업 수준 검증기(validateTaskInterceptRuleReq)뿐이고,
-// 모두 writeErr 로 HTTP 400 을 돌려주는 사용자 전용 경로다(에이전트 도구를 거치지
-// 않는다). 필드명과 kind 열거값(pattern·exact_ip·cidr·kind)은 클라이언트가 그대로
-// 주고받는 와이어 식별자라 번역하지 않고 원문을 유지한다.
-const (
-	errAssetInterceptPatternEmpty      = "패턴을 입력하세요"
-	errAssetInterceptInvalidExactIPFmt = "exact_ip 는 올바른 IP 주소여야 합니다: %s"
-	errAssetInterceptInvalidCIDRFmt    = "cidr 는 올바른 네트워크 대역이어야 합니다(예: 192.168.0.0/16): %s"
-	errAssetInterceptInvalidKindFmt    = "kind 값이 올바르지 않습니다: %s"
 )
 
 // --- asset intercept rule CRUD ---
@@ -50,7 +36,7 @@ func (s *Server) assetInterceptCreateRule(w http.ResponseWriter, r *http.Request
 		return
 	}
 	var req assetInterceptRuleReq
-	if err := decode(r, &req); err != nil {
+	if err := decode(w, r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -77,7 +63,7 @@ func (s *Server) assetInterceptUpdateRule(w http.ResponseWriter, r *http.Request
 		return
 	}
 	var req assetInterceptRuleReq
-	if err := decode(r, &req); err != nil {
+	if err := decode(w, r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -123,7 +109,7 @@ func (s *Server) assetInterceptToggleRule(w http.ResponseWriter, r *http.Request
 	var req struct {
 		Enabled bool `json:"enabled"`
 	}
-	if err := decode(r, &req); err != nil {
+	if err := decode(w, r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -143,28 +129,60 @@ type assetInterceptRuleReq struct {
 	Note    string `json:"note"`
 }
 
-// validateAssetInterceptRuleReq normalizes and validates a rule. It trims the
-// pattern and, for the strictly-formatted kinds (exact_ip / cidr), rejects
-// malformed values; fuzzy kinds and domain/url patterns are left as free text
-// (the enforcement layer decides how to interpret them).
+// validateAssetInterceptRuleReq normalizes and validates a rule. Patterns are
+// trimmed and canonicalized to the spelling the enforcement layer compares
+// against, so an equivalent variant cannot be stored and later fail to match a
+// canonical target: domains are lower-cased, lose one trailing dot and are
+// IDNA-mapped; IPs are unmapped/zone-stripped; CIDRs are masked. Malformed
+// exact_ip/cidr values are rejected, and so are malformed domains (see
+// db.ValidInterceptDomain and db.ValidFuzzyDomainPattern). URL patterns stay
+// free text.
 func validateAssetInterceptRuleReq(req *assetInterceptRuleReq) error {
 	req.Pattern = strings.TrimSpace(req.Pattern)
 	if req.Pattern == "" {
-		return errors.New(errAssetInterceptPatternEmpty)
+		return fmt.Errorf("pattern cannot be empty")
 	}
 	switch req.Kind {
-	case "exact_domain", "exact_url", "fuzzy_domain", "fuzzy_ip", "fuzzy_url":
-		// free-form, no format check
+	case "exact_domain":
+		d, err := db.ValidInterceptDomain(req.Pattern)
+		if err != nil {
+			return fmt.Errorf("exact_domain is not a valid domain: %q %v", req.Pattern, err)
+		}
+		req.Pattern = d
+	case "fuzzy_domain":
+		d, err := db.ValidFuzzyDomainPattern(req.Pattern)
+		if err != nil {
+			return fmt.Errorf("fuzzy_domain is not a valid domain: %q %v", req.Pattern, err)
+		}
+		req.Pattern = d
+	case "domain_suffix":
+		d, err := db.ValidDomainSuffixPattern(req.Pattern)
+		if err != nil {
+			return fmt.Errorf("domain_suffix is not a valid domain (e.g. example.com): %q %v", req.Pattern, err)
+		}
+		if strings.ContainsAny(d, "*/:") {
+			return fmt.Errorf("domain_suffix is not a valid domain (e.g. example.com): %s", req.Pattern)
+		}
+		req.Pattern = d
 	case "exact_ip":
-		if net.ParseIP(req.Pattern) == nil {
-			return fmt.Errorf(trMsg(errAssetInterceptInvalidExactIPFmt), req.Pattern)
+		ip, ok := db.CanonicalInterceptIP(req.Pattern)
+		if !ok {
+			return fmt.Errorf("exact_ip is not a valid IP address: %s", req.Pattern)
 		}
+		req.Pattern = ip
+	case "fuzzy_ip":
+		// A substring of an IP literal: case-insensitive like the matcher.
+		req.Pattern = strings.ToLower(req.Pattern)
 	case "cidr":
-		if _, _, err := net.ParseCIDR(req.Pattern); err != nil {
-			return fmt.Errorf(trMsg(errAssetInterceptInvalidCIDRFmt), req.Pattern)
+		p, err := netip.ParsePrefix(req.Pattern)
+		if err != nil {
+			return fmt.Errorf("cidr is not a valid network (e.g. 192.168.0.0/16): %s", req.Pattern)
 		}
+		req.Pattern = p.Masked().String()
+	case "exact_url", "fuzzy_url":
+		// free-form, no format check
 	default:
-		return fmt.Errorf(trMsg(errAssetInterceptInvalidKindFmt), req.Kind)
+		return fmt.Errorf("invalid kind: %s", req.Kind)
 	}
 	return nil
 }

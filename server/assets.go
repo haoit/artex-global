@@ -18,28 +18,12 @@ type companyScopeInputs []db.ScopeInput
 
 const maxCompanyMutationBodyBytes = 2 << 20
 
-// 회사·자산 API 가 사용자에게 돌려주는 오류 응답 문구. 용어집 기준으로 company 는
-// "회사"로 둔다. 사람이 읽는 메시지만 한국어로 두고 식별자·필드명은 원문 보존.
-const (
-	errCompanyRequestTooLarge = "요청 본문이 너무 큽니다"
-	errCompanyNameConflict    = "이미 존재하는 회사 이름입니다"
-)
-
-// 자산 출처(provenance) summary 라벨. task_asset_links.source_summary 에 저장돼 작업
-// 상세 화면(sessions·assets 탭)에 그대로 표시되는 사용자 노출 문구다. 한곳에 모아
-// 두어 같은 패널에서 출처 라벨이 언어별로 어긋나지 않게 한다(db.manualTaskScopeSummary
-// 도 같은 성격의 수동 추가 라벨). 비교·분기에 쓰이지 않는 표시 전용 값이다.
-const (
-	taskAssetSourceAPISummary  = "자산 API 로 등록"
-	taskAssetSourceTaskSummary = "작업 설명 또는 목표로 초기화"
-)
-
 func decodeCompanyMutationRequest(w http.ResponseWriter, r *http.Request, value any) bool {
 	r.Body = http.MaxBytesReader(w, r.Body, maxCompanyMutationBodyBytes)
 	if err := json.NewDecoder(r.Body).Decode(value); err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
-			writeErr(w, http.StatusRequestEntityTooLarge, errCompanyRequestTooLarge)
+			writeErr(w, http.StatusRequestEntityTooLarge, "Request body too large")
 		} else {
 			writeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
 		}
@@ -84,6 +68,33 @@ func (s *Server) companyStore() *db.CompanyStore {
 		return nil
 	}
 	return s.m.pg.Companies()
+}
+
+// companyHosts lists the hosts a company owns, for the views that filter on a
+// host string instead of an asset id (traffic). Empty for "all companies" and
+// for a company that owns no host yet.
+func (s *Server) companyHosts(id int64) ([]string, error) {
+	if id <= 0 || s.m.pg == nil {
+		return nil, nil
+	}
+	rows, err := s.m.pg.Query(`
+		SELECT DISTINCT COALESCE(NULLIF(domain, ''), NULLIF(ip, ''))
+		FROM assets
+		WHERE company_id = $1
+		  AND COALESCE(NULLIF(domain, ''), NULLIF(ip, '')) IS NOT NULL`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var host string
+		if err := rows.Scan(&host); err != nil {
+			return nil, err
+		}
+		out = append(out, host)
+	}
+	return out, rows.Err()
 }
 
 // =====================================================================
@@ -131,10 +142,11 @@ func (s *Server) createCompany(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	id, added, skipped, invalid, scopeErrs, err := cs.CreateCompanyWithScope(req.Name, req.Logo, req.Scope, "api")
+	// Operator API: the rules are an operator decision and may grant egress.
+	id, added, skipped, invalid, scopeErrs, err := cs.CreateCompanyWithScope(req.Name, req.Logo, req.Scope, "api", true)
 	if err != nil {
 		if errors.Is(err, db.ErrCompanyNameConflict) {
-			writeErr(w, http.StatusConflict, errCompanyNameConflict)
+			writeErr(w, http.StatusConflict, "Company name already exists")
 			return
 		}
 		var validationErr *db.CompanyScopeValidationError
@@ -220,10 +232,11 @@ func (s *Server) addCompanyScope(w http.ResponseWriter, r *http.Request) {
 	var added, skipped, invalid int
 	var errs []string
 	var mutationErr error
+	// Operator API: the rules are an operator decision and may grant egress.
 	if req.Reset {
-		added, invalid, errs, mutationErr = cs.UpdateScopeInputsChecked(id, req.Scope, req.Reason)
+		added, invalid, errs, mutationErr = cs.UpdateScopeInputsChecked(id, req.Scope, req.Reason, true)
 	} else {
-		added, skipped, invalid, errs, mutationErr = cs.AddScopeInputsChecked(id, req.Scope, req.Reason)
+		added, skipped, invalid, errs, mutationErr = cs.AddScopeInputsChecked(id, req.Scope, req.Reason, true)
 	}
 	if mutationErr != nil {
 		if errors.Is(mutationErr, db.ErrCompanyNotFound) {
@@ -363,11 +376,14 @@ func (s *Server) listAssets(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// task_id scopes the DSL search to a task's assets (the task detail
-		// "测试资产" search); 0 means the global asset view.
+		// "test assets" search); 0 means the global asset view. company_id
+		// narrows it to one company (the sidebar switcher). Both are applied as
+		// SQL clauses next to the compiled DSL, never pasted into the DSL text.
 		taskID, _ := strconv.ParseInt(q.Get("task_id"), 10, 64)
-		total, err = as.CountDSL(dsl, typ, taskID)
+		companyID, _ := strconv.ParseInt(q.Get("company_id"), 10, 64)
+		total, err = as.CountDSLForCompany(dsl, typ, taskID, companyID)
 		if err == nil && offset < total {
-			assets, err = as.QueryDSL(dsl, typ, taskID, limit, offset)
+			assets, err = as.QueryDSLForCompany(dsl, typ, taskID, companyID, limit, offset)
 		}
 	} else {
 		companyID, _ := strconv.ParseInt(q.Get("company_id"), 10, 64)
@@ -463,11 +479,6 @@ func (s *Server) deleteAssets(w http.ResponseWriter, r *http.Request) {
 // =====================================================================
 
 func (s *Server) insertAssets(w http.ResponseWriter, r *http.Request) {
-	as := s.assetStore()
-	if as == nil {
-		writeErr(w, 503, "database unavailable")
-		return
-	}
 	var req struct {
 		TaskID int64 `json:"task_id"`
 		Assets []struct {
@@ -504,8 +515,18 @@ func (s *Server) insertAssets(w http.ResponseWriter, r *http.Request) {
 			Params []map[string]any `json:"params"`
 		} `json:"assets"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decode(w, r, &req); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeErr(w, http.StatusRequestEntityTooLarge, "Request body too large")
+			return
+		}
 		writeErr(w, 400, "invalid JSON: "+err.Error())
+		return
+	}
+	as := s.assetStore()
+	if as == nil {
+		writeErr(w, 503, "database unavailable")
 		return
 	}
 
@@ -558,7 +579,7 @@ func (s *Server) insertAssets(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if req.TaskID > 0 {
-			_ = as.SetTaskAssetSource(req.TaskID, id, "api", taskAssetSourceAPISummary, nil)
+			_ = as.SetTaskAssetSource(req.TaskID, id, "api", "registered via the asset API", nil)
 		}
 		results = append(results, result{Index: i, ID: id, Type: a.Type})
 	}

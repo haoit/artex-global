@@ -15,14 +15,14 @@ import {
   SearchIcon,
   SmartphoneIcon,
 } from "lucide-react";
-import { useTranslations } from "next-intl";
 
 import { Button } from "@/components/ui/button";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
+import { t } from "@/i18n";
 import type { FindingAssetKind, FindingAssetNode } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-// 图标沿用资产页的类型映射,同一种资产在两处长得一样。
+// Icons reuse the assets page's type mapping, so the same asset kind looks the same in both places.
 const KIND_ICON: Record<FindingAssetKind, LucideIcon> = {
   company: BuildingIcon,
   root_domain: GlobeIcon,
@@ -34,12 +34,23 @@ const KIND_ICON: Record<FindingAssetKind, LucideIcon> = {
   none: CircleDashedIcon,
 };
 
-// TreeNode 是节点数组组装出来的树。后端已按「同父下发现多的在前」排好序,
-// 这里只需按数组顺序挂载。
+const KIND_LABEL: Record<FindingAssetKind, string> = {
+  company: t("Company"),
+  root_domain: t("Root domain"),
+  subdomain: t("Subdomain"),
+  ip: "IP",
+  app: t("App"),
+  service: t("Service"),
+  endpoint: t("Endpoint"),
+  none: t("Unlinked"),
+};
+
+// TreeNode is the tree assembled from the node array. The backend already sorts by "most findings under the same parent first",
+// so mounting in array order is all that's needed.
 interface TreeNode extends FindingAssetNode {
   children: TreeNode[];
   depth: number;
-  /** 树上真正渲染的文字;完整 label 仍保留在 label 里(悬停提示与面包屑用)。 */
+  /** The text actually rendered on the tree; the full label stays in label (for tooltips and breadcrumbs). */
   display: string;
 }
 
@@ -55,8 +66,8 @@ function parseAssetURL(raw: string): URL | null {
   }
 }
 
-// hostOf 取一个节点代表的宿主:URL 取 hostname,「host:port」取 host,其余就是
-// 标签本身(根域名 / 子域名 / IP)。
+// hostOf returns the host a node stands for: hostname for URLs, host for "host:port", otherwise
+// the label itself (root domain / subdomain / IP).
 function hostOf(label: string): string {
   const url = parseAssetURL(label);
   if (url) return stripBrackets(url.hostname);
@@ -64,25 +75,25 @@ function hostOf(label: string): string {
   return stripBrackets(hostPort ? hostPort[1] : label);
 }
 
-// shortLabel 去掉与父节点重复的前缀。service / endpoint 的 label 是完整 URL,而
-// 宿主域名/IP 上一行已经写过了 —— 深层节点本来就窄,再把 host 重复一遍,真正有
-// 信息量的端口和路径就全被截断掉了。完整值仍在 title 与面包屑里。
+// shortLabel drops the prefix duplicated with the parent node. service / endpoint labels are full URLs, while
+// the host domain/IP is already on the line above — deep nodes are narrow to begin with, and repeating the host would
+// truncate the port and path, which carry the real information. The full value stays in the title and breadcrumbs.
 function shortLabel(node: FindingAssetNode, parent?: FindingAssetNode): string {
   if (!parent) return node.label;
 
-  // 子域名挂在根域名下:去掉根域名后缀,只留自己那一段。
+  // Subdomains hang under their root domain: drop the root-domain suffix and keep only their own segment.
   if (node.kind === "subdomain" && node.label.endsWith(`.${parent.label}`)) {
     return node.label.slice(0, -(parent.label.length + 1)) || node.label;
   }
   if (node.kind !== "service" && node.kind !== "endpoint") return node.label;
 
-  // 父标签正好是自己的前缀(接口挂在同 URL 的服务下、服务挂在同 IP 下):直接砍掉。
+  // The parent label is exactly our prefix (endpoints under the service with the same URL, services under the same IP): cut it off.
   if (node.label.startsWith(parent.label)) {
     return node.label.slice(parent.label.length) || node.label;
   }
 
-  // 否则只有父节点确实就是这个 URL 的宿主时才简写,不然会丢掉辨识信息
-  // (比如服务因为缺子域名资产行而直接挂在根域名下,那就得显示完整 URL)。
+  // Otherwise shorten only when the parent really is this URL's host, or distinguishing information is lost
+  // (e.g. a service hung directly under the root domain for lack of a subdomain row must show the full URL).
   if (hostOf(node.label) !== hostOf(parent.label)) return node.label;
 
   const url = parseAssetURL(node.label);
@@ -103,7 +114,7 @@ export function buildAssetTree(nodes: FindingAssetNode[]): TreeNode[] {
     const current = byKey.get(node.key);
     if (!current) continue;
     const parent = node.parent ? byKey.get(node.parent) : undefined;
-    // 父节点缺失(被截断层级丢掉)时上提为顶层,不让子树整个消失。
+    // When the parent is missing (dropped by truncated levels), promote to top level so the subtree doesn't vanish.
     if (parent) {
       parent.children.push(current);
       current.display = shortLabel(node, parent);
@@ -119,8 +130,8 @@ export function buildAssetTree(nodes: FindingAssetNode[]): TreeNode[] {
   return roots;
 }
 
-// assetPathOf 返回从顶层到该节点的路径,用于右侧面包屑。每一级同样只显示相对
-// 上一级的增量(display),完整值留在 label 里。
+// assetPathOf returns the path from the top level to a node, for the breadcrumb on the right. Each level
+// likewise shows only its delta relative to the parent (display); the full value stays in label.
 export function assetPathOf(nodes: FindingAssetNode[], key: string | null): (FindingAssetNode & { display: string })[] {
   if (!key) return [];
   const byKey = new Map(nodes.map((n) => [n.key, n]));
@@ -135,8 +146,8 @@ export function assetPathOf(nodes: FindingAssetNode[], key: string | null): (Fin
   return path.map((node, index) => ({ ...node, display: shortLabel(node, path[index - 1]) }));
 }
 
-// filterTree 按关键词过滤:命中的节点保留,并保留其整条祖先链(祖先自身可以不命中)。
-// 命中节点的子孙一并保留,便于继续下钻。
+// filterTree filters by keyword: matching nodes are kept along with their full ancestor chain (the ancestors themselves need not match).
+// Descendants of matching nodes are kept too, so drilling down stays possible.
 function filterTree(nodes: TreeNode[], keyword: string): TreeNode[] {
   const kw = keyword.trim().toLowerCase();
   if (!kw) return nodes;
@@ -150,7 +161,7 @@ function filterTree(nodes: TreeNode[], keyword: string): TreeNode[] {
   return nodes.map(walk).filter((n): n is TreeNode => n !== null);
 }
 
-// collectKeys 收集一棵(子)树里的全部 key,用于「展开全部匹配项」。
+// collectKeys collects every key in a (sub)tree, for "expand all matches".
 function collectKeys(nodes: TreeNode[], out: Set<string> = new Set()): Set<string> {
   for (const node of nodes) {
     out.add(node.key);
@@ -166,9 +177,9 @@ interface AssetTreeProps {
   loading?: boolean;
   truncated?: boolean;
   droppedKinds?: string[];
-  /** 未选中任何资产时右侧展示的发现总数,用于「全部资产」那一行。 */
+  /** Total findings shown on the right when no asset is selected, for the "All assets" row. */
   findingTotal: number;
-  /** 资产视图不轮询,树的计数靠这个按钮或页面内的增删改来刷新。 */
+  /** The asset view doesn't poll; tree counts refresh via this button or in-page mutations. */
   onRefresh?: () => void;
 }
 
@@ -182,17 +193,15 @@ export function AssetTree({
   findingTotal,
   onRefresh,
 }: AssetTreeProps) {
-  const t = useTranslations("findings");
-  const kindLabel = (kind: string) => (t.has(`assetTree.kind.${kind}`) ? t(`assetTree.kind.${kind}`) : kind);
   const [keyword, setKeyword] = React.useState("");
   const [expanded, setExpanded] = React.useState<Set<string>>(() => new Set());
-  // 记住用户手动折叠过的节点,免得「默认展开顶层」在每次刷新后又把它们撑开。
+  // Remember nodes the user collapsed manually, so "expand the top level by default" doesn't reopen them after every refresh.
   const [collapsed, setCollapsed] = React.useState<Set<string>>(() => new Set());
 
   const roots = React.useMemo(() => buildAssetTree(nodes), [nodes]);
   const visible = React.useMemo(() => filterTree(roots, keyword), [roots, keyword]);
 
-  // 搜索时把匹配到的分支全部展开,否则命中项藏在折叠节点里等于没搜。
+  // While searching, expand every matched branch, otherwise hits hidden inside collapsed nodes are as good as not found.
   const searching = keyword.trim() !== "";
   const searchKeys = React.useMemo(() => (searching ? collectKeys(visible) : null), [searching, visible]);
 
@@ -200,7 +209,7 @@ export function AssetTree({
     (node: TreeNode) => {
       if (searchKeys) return searchKeys.has(node.key);
       if (expanded.has(node.key)) return true;
-      // 顶层默认展开一层:再深的层级要用户自己点开,免得一次铺开上千行。
+      // Expand the top level by default: deeper levels are left to the user, avoiding thousands of rows laid out at once.
       return node.depth === 0 && !collapsed.has(node.key);
     },
     [collapsed, expanded, searchKeys],
@@ -225,9 +234,9 @@ export function AssetTree({
     [isExpanded],
   );
 
-  let emptyHint = t("assetTree.emptyNoAsset");
-  if (loading) emptyHint = t("common.loading");
-  else if (searching) emptyHint = t("assetTree.emptyNoMatch");
+  let emptyHint = t("No findings are linked to assets under the current filters.");
+  if (loading) emptyHint = t("Loading…");
+  else if (searching) emptyHint = t("No matching assets.");
 
   const rows: React.ReactNode[] = [];
   const pushRows = (list: TreeNode[]) => {
@@ -256,8 +265,8 @@ export function AssetTree({
             type="search"
             value={keyword}
             onChange={(event) => setKeyword(event.target.value)}
-            placeholder={t("assetTree.filterPlaceholder")}
-            aria-label={t("assetTree.filterPlaceholder")}
+            placeholder={t("Filter assets")}
+            aria-label={t("Filter assets")}
           />
           <InputGroupAddon>
             <SearchIcon aria-hidden="true" />
@@ -270,8 +279,8 @@ export function AssetTree({
             className="size-8 shrink-0 text-muted-foreground"
             onClick={onRefresh}
             disabled={loading}
-            aria-label={t("assetTree.refresh")}
-            title={t("assetTree.refresh")}
+            aria-label={t("Refresh asset tree")}
+            title={t("Refresh asset tree")}
           >
             <RefreshCwIcon className={cn("size-4", loading && "animate-spin")} />
           </Button>
@@ -286,7 +295,7 @@ export function AssetTree({
           selected === null ? "bg-accent font-medium" : "hover:bg-accent/50",
         )}
       >
-        <span>{t("asset.all")}</span>
+        <span>{t("All assets")}</span>
         <span className="text-xs tabular-nums text-muted-foreground">{findingTotal}</span>
       </button>
 
@@ -299,9 +308,10 @@ export function AssetTree({
 
       {truncated && (
         <p className="px-1 text-xs text-muted-foreground">
-          {t("assetTree.truncated", {
-            kinds: (droppedKinds ?? []).map((k) => kindLabel(k)).join(" / "),
-          })}
+          {t(
+            "Too many assets; the {kinds} levels are hidden (their counts still roll up into the parents). Narrow with the filters or the filter box to see the full hierarchy.",
+            { kinds: (droppedKinds ?? []).map((k) => KIND_LABEL[k as FindingAssetKind] ?? k).join(" / ") },
+          )}
         </p>
       )}
     </div>
@@ -321,8 +331,6 @@ function AssetTreeRow({
   onToggle: () => void;
   onSelect: () => void;
 }) {
-  const t = useTranslations("findings");
-  const kindLabel = t.has(`assetTree.kind.${node.kind}`) ? t(`assetTree.kind.${node.kind}`) : node.kind;
   const Icon = KIND_ICON[node.kind] ?? GlobeIcon;
   const hasChildren = node.children.length > 0;
   return (
@@ -338,7 +346,7 @@ function AssetTreeRow({
           type="button"
           onClick={onToggle}
           className="flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground hover:text-foreground"
-          aria-label={open ? t("assetTree.collapse") : t("assetTree.expand")}
+          aria-label={open ? t("Collapse") : t("Expand")}
           aria-expanded={open}
         >
           <ChevronRightIcon className={cn("size-3.5 transition-transform", open && "rotate-90")} />
@@ -350,23 +358,23 @@ function AssetTreeRow({
         type="button"
         onClick={onSelect}
         className="flex min-w-0 flex-1 items-center gap-1.5 py-1 text-left"
-        title={`${kindLabel} · ${node.label}`}
+        title={`${KIND_LABEL[node.kind] ?? node.kind} · ${node.label}`}
       >
         <Icon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
         <span className={cn("min-w-0 truncate", selected && "font-medium")}>{node.display}</span>
       </button>
       <span className="flex shrink-0 items-center gap-1 text-xs tabular-nums">
         {node.critical > 0 && (
-          <span className="text-rose-600" title={t("assetTree.criticalCount", { count: node.critical })}>
+          <span className="text-rose-600" title={t("Critical {count}", { count: node.critical })}>
             {node.critical}
           </span>
         )}
         {node.high > 0 && (
-          <span className="text-red-500" title={t("assetTree.highCount", { count: node.high })}>
+          <span className="text-red-500" title={t("High {count}", { count: node.high })}>
             {node.high}
           </span>
         )}
-        <span className="text-muted-foreground" title={t("assetTree.totalCount", { count: node.total })}>
+        <span className="text-muted-foreground" title={t("{count} findings total", { count: node.total })}>
           {node.total}
         </span>
       </span>

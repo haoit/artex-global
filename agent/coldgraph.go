@@ -17,6 +17,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/Autumn-27/artex/db"
@@ -191,7 +192,7 @@ func (g *coldGraph) eligibleCold(structCold map[int64]bool, coldSince map[int64]
 }
 
 // block is a group of cold nodes to fold into one digest, plus the external
-// parent nodes that anchor them (§3.1 "父作锚不作成员"): anchors are fed to the
+// parent nodes that anchor them (§3.1 "parents are anchors, not members"): anchors are fed to the
 // compressor as context but never become members / never get a covers edge.
 type block struct {
 	Members []int64 // sorted; the nodes this digest covers
@@ -247,7 +248,7 @@ func (g *coldGraph) group(set map[int64]bool, p coldParams) []block {
 		if len(ids) < p.K {
 			continue
 		}
-		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+		slices.Sort(ids)
 		memberSet := make(map[int64]bool, len(ids))
 		for _, m := range ids {
 			memberSet[m] = true
@@ -269,7 +270,7 @@ func (g *coldGraph) group(set map[int64]bool, p coldParams) []block {
 		for a := range anchorSet {
 			anchors = append(anchors, a)
 		}
-		sort.Slice(anchors, func(i, j int) bool { return anchors[i] < anchors[j] })
+		slices.Sort(anchors)
 		blocks = append(blocks, block{Members: ids, Anchors: anchors})
 	}
 	// Deterministic order: by smallest member id.

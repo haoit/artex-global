@@ -6,14 +6,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 )
 
-// ---------- P3 agent triggers (사용자 지정 에이전트 전용) ----------
-
-// 트리거 설정을 검증할 때 사용자에게 돌려주는 오류 문구.
-const (
-	errTriggerNoCondition  = "트리거 조건을 하나 이상 선택하세요(정기 실행/취약점 발견/목표 달성/작업 시간 초과/도구 호출/작업 생성)"
-	errTriggerToolSetEmpty = "도구 호출 트리거는 도구를 하나 이상 선택하세요"
-	errTriggerCustomOnly   = "트리거는 사용자 지정 에이전트만 지원합니다"
-)
+// ---------- P3 agent triggers (custom agents only) ----------
 
 func (s *Server) pgListTriggers(w http.ResponseWriter, r *http.Request) {
 	pg, a, ok := s.agentByKey(w, r)
@@ -49,10 +42,10 @@ type triggerReq struct {
 // at least one condition, and on_tool_call requires a non-empty tool set.
 func validateTrigger(req *triggerReq) string {
 	if req.IntervalSec == 0 && !req.OnFinding && !req.OnGoalMet && !req.OnTaskTimeout && !req.OnToolCall && !req.OnTaskCreate {
-		return errTriggerNoCondition
+		return "select at least one trigger condition (interval/finding/goal met/task timeout/tool call/task create)"
 	}
 	if req.OnToolCall && len(req.ToolNames) == 0 {
-		return errTriggerToolSetEmpty
+		return "tool-call trigger requires selecting at least one tool"
 	}
 	return ""
 }
@@ -63,11 +56,11 @@ func (s *Server) pgCreateTrigger(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if a.Builtin {
-		writeErr(w, 400, errTriggerCustomOnly)
+		writeErr(w, 400, "triggers are only supported for custom agents")
 		return
 	}
 	var req triggerReq
-	if err := decode(r, &req); err != nil {
+	if err := decode(w, r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -103,7 +96,7 @@ func (s *Server) pgUpdateTrigger(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req triggerReq
-	if err := decode(r, &req); err != nil {
+	if err := decode(w, r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}

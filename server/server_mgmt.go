@@ -4,12 +4,17 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"log/slog"
+	"mime"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path"
@@ -17,6 +22,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"text/template"
 	"text/template/parse"
 	"time"
@@ -25,6 +32,9 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/notify"
+	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/skill"
 )
@@ -64,77 +74,10 @@ func validSkillName(name string) bool {
 // lowercase letters / digits / underscores.
 var reAgentKey = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
 
-// F3b: 사용자(관리 콘솔 UI)에게 writeErr/writeJSON 으로 노출되는 응답 문구만 한국어로 모은다.
-// 두뇌 段[A]·에이전트 도구 설명·로그(log.Printf)·코드 주석은 BRIEF 방침대로 원문을 보존하고,
-// 식별자·필드명(key·llm_profile_id·file·SKILL.md·name)·enum·%s/%d·err.Error() 도 원문 그대로 둔다.
-const (
-	// 모든 관리 핸들러가 거치는 공유 DB 게이트(pg).
-	errMgmtPGUnavailable = "관리 콘솔 데이터 소스(PostgreSQL)에 연결되어 있지 않습니다"
-
-	// 작업 삭제
-	errMgmtTaskIDInvalid = "작업 id 가 유효하지 않습니다"
-	errMgmtTaskDeleting  = "작업을 삭제하는 중입니다"
-	errMgmtTaskHasAgents = "실행 중인 에이전트가 남아 있어 작업 삭제를 취소했습니다"
-
-	// 에이전트 CRUD
-	errMgmtAgentKeyFormat     = "key 는 소문자로 시작하고, 소문자·숫자·밑줄만 사용할 수 있습니다"
-	errMgmtNameEmpty          = "이름은 비워 둘 수 없습니다"
-	errMgmtAgentKeyExists     = "이미 존재하는 key 입니다"
-	errMgmtBuiltinNoEditMeta  = "내장 에이전트는 이름/설명을 수정할 수 없습니다"
-	errMgmtBuiltinNoDelete    = "내장 에이전트는 삭제할 수 없습니다"
-	errMgmtLLMProfileIDFormat = "llm_profile_id 형식이 올바르지 않습니다"
-	errMgmtLLMProfileInvalid  = "지정한 LLM 설정이 존재하지 않거나 유효하지 않습니다"
-	errMgmtNoBuiltinPrompt    = "이 에이전트에는 내장 기본 프롬프트가 없어 복원할 수 없습니다"
-
-	// 도구 (뒤에 key 를 이어 붙임)
-	errMgmtToolNotFound   = "도구를 찾을 수 없습니다: "
-	errMgmtNotBuiltinTool = "내장 도구가 아니거나 존재하지 않습니다: "
-
-	// MCP
-	errMgmtMCPNotFound      = "MCP 를 찾을 수 없습니다"
-	errMgmtToolDiscoverFail = "도구 발견에 실패했습니다: " // 뒤에 err.Error()
-
-	// 스킬 업로드
-	errMgmtSkillNameInvalid = "스킬 이름이 올바르지 않습니다"
-	errMgmtSkillNoFile      = "업로드 파일이 없거나(폼 필드 file) 크기 제한을 초과했습니다"
-	errMgmtSkillNoMDInZip   = "압축 파일 안에서 SKILL.md 를 찾지 못했습니다"
-	errMgmtSkillReadMDFail  = "SKILL.md 를 읽지 못했습니다: " // 뒤에 err.Error()
-	errMgmtSkillNamePre     = "스킬 이름이 올바르지 않습니다(SKILL.md 의 name 필드에서 가져옴): "
-	errMgmtSkillNamePost    = " (64자 이하, 글자로 시작, 소문자·숫자·하이픈 또는 한글 등 비 ASCII 글자만 쓸 수 있고, 공백·점·경로 구분자는 쓸 수 없습니다)"
-	// "이미 존재" 는 web system/skills/page.tsx 가 includes("이미 존재") 로 덮어쓰기 흐름을
-	// 띄우는 교차 스택 센티넬이다. 이 접두어를 바꾸면 프론트 미러도 함께 고쳐야 한다.
-	errMgmtSkillExistsPre    = "이미 존재하는 스킬입니다: "
-	errMgmtSkillExistsPost   = " (덮어쓰려면 확인 후 다시 시도하세요)"
-	errMgmtSkillZipBadPath   = "압축 파일에 잘못된 경로가 들어 있습니다 " // 뒤에 항목 이름 + ": " + 사유
-	errMgmtSkillZipTooMany   = "압축 파일에 파일이 너무 많습니다"
-	errMgmtSkillFileTooLarge = "파일이 너무 큽니다: " // 뒤에 경로
-	errMgmtSkillZipTooLarge  = "압축을 푼 뒤 크기가 너무 큽니다"
-	errMgmtSkillNoMDAfter    = "압축을 푼 뒤 SKILL.md 가 없습니다"
-	errMgmtSkillInstallFail  = "설치에 실패했습니다: " // 뒤에 err.Error()
-
-	// LLM 설정 삭제
-	errMgmtLLMActiveDelete = "현재 활성화된 LLM 설정은 삭제할 수 없습니다. 먼저 다른 설정을 활성화하세요"
-	errMgmtLLMRefChanged   = "LLM 설정이 작업이나 대화에서 수정되는 중입니다. 다시 시도하세요"
-	errMgmtLLMRefTimeout   = "LLM 설정 참조가 해제되기를 기다리다 시간이 초과되었습니다. 다시 시도하세요"
-
-	// LLM 연결 테스트·모델 목록 조회 (pgListModels)
-	errMgmtNoAPIKey      = "API Key 가 제공되지 않았습니다"
-	errMgmtBuildReqFail  = "요청을 만들지 못했습니다: "       // 뒤에 err.Error()
-	errMgmtReqFail       = "요청에 실패했습니다: "          // 뒤에 err.Error()
-	errMgmtAPIReturned   = "API 가 %d 를 반환했습니다: %s" // fmt.Sprintf
-	errMgmtParseRespFail = "응답을 해석하지 못했습니다: "      // 뒤에 err.Error()
-	errMgmtNoModelList   = "모델 목록을 가져오지 못했습니다"
-
-	// 프롬프트 템플릿 편집기 (validateTemplate)
-	errMgmtTmplSyntax  = "템플릿 문법 오류: " // 뒤에 err.Error()
-	errMgmtTmplVarPre  = "변수 {{."
-	errMgmtTmplVarPost = "}} 는 이 에이전트의 허용 목록에 없습니다"
-)
-
 // pgReady returns the PG handle, or writes 503 and returns nil if unavailable.
 func (s *Server) pg(w http.ResponseWriter) *db.DB {
 	if s.m.pg == nil {
-		writeErr(w, 503, errMgmtPGUnavailable)
+		writeErr(w, 503, "management console data source (PostgreSQL) is not connected")
 		return nil
 	}
 	return s.m.pg
@@ -145,7 +88,102 @@ func pathInt(r *http.Request, name string) (int64, bool) {
 	return n, err == nil
 }
 
-func decode(r *http.Request, v any) error { return json.NewDecoder(r.Body).Decode(v) }
+// decodeMaxBytes is the default JSON body cap. Multipart uploads get the larger
+// maxMultipartBodyBytes here instead; the upload handlers set their own,
+// tighter limit. A smaller MaxBytesReader installed by a handler still wins,
+// because it sits inside this one.
+const decodeMaxBytes = 32 << 20
+
+// maxMultipartBodyBytes caps any request that declares a multipart Content-Type.
+// It is the largest limit an upload handler sets (chat attachments; workspace
+// uploads and skill zips are smaller), so no real upload is refused, while a
+// handler that decodes JSON straight from r.Body can no longer be handed an
+// unbounded body just by labelling the request multipart.
+const maxMultipartBodyBytes = maxChatUpload + chatUploadMultipartOverhead
+
+// limitedBody records a MaxBytesError so a later 400 can be answered as 413.
+type limitedBody struct {
+	io.ReadCloser
+	tooLarge bool
+}
+
+func (b *limitedBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		b.tooLarge = true
+	}
+	return n, err
+}
+
+type bodyLimitWriter struct {
+	http.ResponseWriter
+	tooLarge func() bool
+}
+
+func (b *bodyLimitWriter) WriteHeader(code int) {
+	if code == http.StatusBadRequest && b.tooLarge != nil && b.tooLarge() {
+		code = http.StatusRequestEntityTooLarge
+	}
+	b.ResponseWriter.WriteHeader(code)
+}
+
+func (b *bodyLimitWriter) Flush() {
+	if f, ok := b.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (b *bodyLimitWriter) Unwrap() http.ResponseWriter { return b.ResponseWriter }
+
+// limitRequestBody caps a non-multipart body at decodeMaxBytes and passes the
+// real ResponseWriter into MaxBytesReader. A handler that then answers 400 for
+// that read is rewritten to 413. A multipart body gets the plain upload-sized
+// cap instead: it is not a limitedBody, so decode still applies the JSON cap
+// if a JSON handler receives it, and upload handlers keep their own messages.
+func limitRequestBody(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body == nil || r.Body == http.NoBody {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if isMultipart(r) {
+			r.Body = http.MaxBytesReader(w, r.Body, maxMultipartBodyBytes)
+			next.ServeHTTP(w, r)
+			return
+		}
+		body := &limitedBody{ReadCloser: http.MaxBytesReader(w, r.Body, decodeMaxBytes)}
+		r.Body = body
+		next.ServeHTTP(&bodyLimitWriter{ResponseWriter: w, tooLarge: func() bool { return body.tooLarge }}, r)
+	})
+}
+
+func isMultipart(r *http.Request) bool {
+	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil {
+		return false
+	}
+	return strings.HasPrefix(media, "multipart/")
+}
+
+func decode(w http.ResponseWriter, r *http.Request, v any) error {
+	if r.Body != nil {
+		if _, already := r.Body.(*limitedBody); !already {
+			r.Body = &limitedBody{ReadCloser: http.MaxBytesReader(w, r.Body, decodeMaxBytes)}
+		}
+	}
+	err := json.NewDecoder(r.Body).Decode(v)
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		if lb, ok := r.Body.(*limitedBody); ok {
+			lb.tooLarge = true
+		}
+		// Return the original error: a caller that maps 413 itself keeps working,
+		// and the middleware still rewrites a 400 for callers that do not.
+		return tooLarge
+	}
+	return err
+}
 
 // ---------- tasks (delete) ----------
 
@@ -186,7 +224,7 @@ func (s *Server) abortTaskDelete(taskID string) {
 			state := task.lifecycleSnapshot()
 			keepPaused = state.Paused || state.Queued
 			if getErr != nil {
-				log.Printf("[task-delete] task %s 读取持久状态失败，使用内存状态恢复屏障: %v", taskID, getErr)
+				slog.Warn("[task-delete] failed to read persisted state, restoring barrier from in-memory state", "task_id", taskID, "err", getErr)
 			}
 		} else if getErr == nil {
 			// The request targeted a task that does not exist. Do not retain a
@@ -200,16 +238,16 @@ func (s *Server) abortTaskDelete(taskID string) {
 func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 	id, ok := canonicalTaskID(r.PathValue("id"))
 	if !ok {
-		writeErr(w, http.StatusBadRequest, errMgmtTaskIDInvalid)
+		writeErr(w, http.StatusBadRequest, "invalid task id")
 		return
 	}
 	var opts DeleteTaskOptions
-	if err := decode(r, &opts); err != nil && err != io.EOF {
+	if err := decode(w, r, &opts); err != nil && err != io.EOF {
 		writeErr(w, 400, "invalid JSON: "+err.Error())
 		return
 	}
 	if !s.beginTaskDelete(id) {
-		writeErr(w, http.StatusConflict, errMgmtTaskDeleting)
+		writeErr(w, http.StatusConflict, "task is being deleted")
 		return
 	}
 	deleted := false
@@ -225,13 +263,21 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 	drainCtx, cancelDrain := context.WithTimeout(r.Context(), taskDeleteDrainTimeout)
 	defer cancelDrain()
 	if err := s.waitTaskQuiescent(drainCtx, id); err != nil {
-		writeErr(w, http.StatusConflict, errMgmtTaskHasAgents)
+		writeErr(w, http.StatusConflict, "task still has running agents; deletion cancelled")
 		return
 	}
 
 	if err := s.drainTaskSideQuestions(drainCtx, id); err != nil {
 		writeErr(w, http.StatusConflict, err.Error())
 		return
+	}
+	if s.sandboxClient != nil && s.sandboxMode == sandbox.ModeRequired {
+		dctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		_, derr := s.sandboxClient.Delete(dctx, id)
+		cancel()
+		if derr != nil && !errors.Is(derr, sandbox.ErrNotFound) {
+			log.Printf("[sandbox] delete task %s container resources: %v", id, derr)
+		}
 	}
 	result, err := s.m.DeleteTask(id, opts)
 	if err != nil {
@@ -316,21 +362,21 @@ func (s *Server) pgCreateAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct{ Key, Name, Description string }
-	if err := decode(r, &req); err != nil {
+	if err := decode(w, r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
 	req.Key, req.Name = strings.TrimSpace(req.Key), strings.TrimSpace(req.Name)
 	if !reAgentKey.MatchString(req.Key) {
-		writeErr(w, 400, errMgmtAgentKeyFormat)
+		writeErr(w, 400, "key must start with a lowercase letter and contain only lowercase letters/digits/underscores")
 		return
 	}
 	if req.Name == "" {
-		writeErr(w, 400, errMgmtNameEmpty)
+		writeErr(w, 400, "name must not be empty")
 		return
 	}
 	if exist, _ := pg.GetAgentByKey(req.Key); exist != nil {
-		writeErr(w, 409, errMgmtAgentKeyExists)
+		writeErr(w, 409, "this key already exists")
 		return
 	}
 	a, err := pg.CreateAgent(req.Key, req.Name, req.Description)
@@ -340,7 +386,7 @@ func (s *Server) pgCreateAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	// starter prompt so the editor shows something editable from the start.
 	if err := pg.SeedPromptIfEmpty(a.ID, agent.DefaultAssistantPrompt); err != nil {
-		log.Printf("[agents] seed starter prompt for %s 失败: %v", a.Key, err)
+		slog.Error("[agents] failed to seed starter prompt", "agent", a.Key, "err", err)
 	}
 	writeJSON(w, 200, agentDTO(a))
 }
@@ -352,17 +398,17 @@ func (s *Server) pgUpdateAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if a.Builtin {
-		writeErr(w, 400, errMgmtBuiltinNoEditMeta)
+		writeErr(w, 400, "built-in agent name/description cannot be modified")
 		return
 	}
 	var req struct{ Name, Description string }
-	if err := decode(r, &req); err != nil {
+	if err := decode(w, r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
 	req.Name = strings.TrimSpace(req.Name)
 	if req.Name == "" {
-		writeErr(w, 400, errMgmtNameEmpty)
+		writeErr(w, 400, "name must not be empty")
 		return
 	}
 	if err := pg.UpdateAgentMeta(a.Key, req.Name, req.Description); err != nil {
@@ -380,7 +426,7 @@ func (s *Server) pgDeleteAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if a.Builtin {
-		writeErr(w, 400, errMgmtBuiltinNoDelete)
+		writeErr(w, 400, "built-in agents cannot be deleted")
 		return
 	}
 	if err := pg.DeleteAgent(a.Key); err != nil {
@@ -388,10 +434,10 @@ func (s *Server) pgDeleteAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := pg.RemoveAgentFromToolBindings(a.Key); err != nil {
-		log.Printf("[agents] 清理 %s 工具绑定失败: %v", a.Key, err)
+		slog.Error("[agents] failed to clean up tool bindings", "agent", a.Key, "err", err)
 	}
 	if err := pg.DeleteTriggersForAgent(a.Key); err != nil {
-		log.Printf("[agents] 清理 %s 触发器失败: %v", a.Key, err)
+		slog.Error("[agents] failed to clean up triggers", "agent", a.Key, "err", err)
 	}
 	writeJSON(w, 200, map[string]any{"deleted": a.Key})
 }
@@ -428,9 +474,9 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
 		RunSeconds       *int  `json:"run_seconds"`
 		WebSearch        *bool `json:"web_search"`
 		InteractiveShell *bool `json:"interactive_shell"`
-		// llm_profile_id 三态:字段缺省=不动;显式 null=解绑(跟随任务/全局);数字=绑定该 profile。
+		// llm_profile_id is tri-state: field omitted = leave unchanged; explicit null = unbind (follow task/global); number = bind that profile.
 		LLMProfileID json.RawMessage `json:"llm_profile_id"`
-		// P3 触发后处理策略(三者一起可选,提供任一即整体写入;未提供则不动)。
+		// P3 post-trigger handling policy (the three are optional as a group; providing any one writes the whole set; none provided = leave unchanged).
 		TriggerRunMode     *string `json:"trigger_run_mode"`
 		TriggerMergeMode   *string `json:"trigger_merge_mode"`
 		TriggerMaxParallel *int    `json:"trigger_max_parallel"`
@@ -440,15 +486,15 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	profileChanged := false
-	if req.LLMProfileID != nil { // key present (数字 或 null)
+	if req.LLMProfileID != nil { // key present (number or null)
 		var id *int64
 		if err := json.Unmarshal(req.LLMProfileID, &id); err != nil {
-			writeErr(w, 400, errMgmtLLMProfileIDFormat)
+			writeErr(w, 400, "invalid llm_profile_id format")
 			return
 		}
-		if id != nil { // 绑定:校验目标 profile 有效
+		if id != nil { // bind: validate the target profile
 			if _, ok := s.loadProfileConfig(*id); !ok {
-				writeErr(w, 400, errMgmtLLMProfileInvalid)
+				writeErr(w, 400, "the specified LLM profile does not exist or is invalid")
 				return
 			}
 		}
@@ -459,20 +505,14 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
 		profileChanged = true
 	}
 	if req.MaxTurns != nil {
-		mt := *req.MaxTurns
-		if mt < 0 {
-			mt = 0
-		}
+		mt := max(*req.MaxTurns, 0)
 		if err := pg.SetAgentMaxTurns(a.Key, mt); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
 	}
 	if req.RunSeconds != nil {
-		rs := *req.RunSeconds
-		if rs < 0 {
-			rs = 0
-		}
+		rs := max(*req.RunSeconds, 0)
 		if err := pg.SetAgentRunSeconds(a.Key, rs); err != nil {
 			writeErr(w, 500, err.Error())
 			return
@@ -490,8 +530,8 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// P3 触发策略:三者作为一组写入(SetAgentTriggerBehavior 一次写三列),缺的字段用
-	// 当前存量值回填,避免只传一个把另两个覆盖成默认。
+	// P3 trigger policy: the three are written as a group (SetAgentTriggerBehavior
+	// writes all three columns at once), with missing fields backfilled from current stored values so passing only one does not reset the other two to defaults.
 	if req.TriggerRunMode != nil || req.TriggerMergeMode != nil || req.TriggerMaxParallel != nil {
 		runMode, mergeMode, maxPar := a.TriggerRunMode, a.TriggerMergeMode, a.TriggerMaxParallel
 		if req.TriggerRunMode != nil {
@@ -550,7 +590,7 @@ func (s *Server) pgGetAgent(w http.ResponseWriter, r *http.Request) {
 	if sk == nil {
 		sk = []string{}
 	}
-	// 可选 LLM 配置列表(id/name/model/是否默认),供前端渲染 "默认模型" 下拉;当前绑定见 agent.llm_profile_id。
+	// Optional list of LLM profiles (id/name/model/whether default) for the frontend's "default model" dropdown; the current binding is in agent.llm_profile_id.
 	profs, _ := pg.ListProfiles()
 	llmProfiles := make([]map[string]any, 0, len(profs))
 	for _, p := range profs {
@@ -561,13 +601,13 @@ func (s *Server) pgGetAgent(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{
 		"agent": agentDTO(a), "prompt": cur, "variables": vars, "versions": vers,
 		"visibility":   map[string]any{"mcp": mcp, "skill": sk},
-		"llm_profiles": llmProfiles, // 可绑定的 LLM 配置候选
+		"llm_profiles": llmProfiles, // bindable LLM profile candidates
 
-		"wrapup_prompt":            a.WrapupPrompt,                  // 已保存的收尾提示词(空=用内置默认)
-		"wrapup_default":           agent.WrapupDefault(a.Key),      // 内置默认(供占位/恢复默认)
-		"wrapup_max_turns":         a.WrapupMaxTurns,                // 已保存的收尾轮数(0=用内置默认)
-		"wrapup_max_turns_default": agent.WrapupTurnsDefault(a.Key), // 内置默认轮数(供 "0=默认N" 提示)
-		// 任务级超时收尾词(仅 worker/planner 有内置默认;task_timeout_supported 供前端决定是否显示该分区)
+		"wrapup_prompt":            a.WrapupPrompt,                  // saved wrap-up prompt (empty = use the built-in default)
+		"wrapup_default":           agent.WrapupDefault(a.Key),      // built-in default (for placeholder / restore-default)
+		"wrapup_max_turns":         a.WrapupMaxTurns,                // saved wrap-up turns (0 = use the built-in default)
+		"wrapup_max_turns_default": agent.WrapupTurnsDefault(a.Key), // built-in default turns (for the "0 = default N" hint)
+		// Task-level timeout wrap-up prompt (only worker/planner have a built-in default; task_timeout_supported tells the frontend whether to show this section)
 		"task_timeout_wrapup_supported":         agent.TaskTimeoutWrapupDefault(a.Key) != "",
 		"task_timeout_wrapup_prompt":            a.TaskTimeoutWrapupPrompt,
 		"task_timeout_wrapup_default":           agent.TaskTimeoutWrapupDefault(a.Key),
@@ -582,7 +622,7 @@ func (s *Server) pgSavePrompt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct{ Template, Note string }
-	if err := decode(r, &body); err != nil {
+	if err := decode(w, r, &body); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -600,7 +640,7 @@ func (s *Server) pgSavePrompt(w http.ResponseWriter, r *http.Request) {
 }
 
 // pgResetPrompt restores an agent's prompt body to the in-code built-in default
-// (段 [A]). Only built-in agents have a code default; custom agents have none.
+// (section [A]). Only built-in agents have a code default; custom agents have none.
 func (s *Server) pgResetPrompt(w http.ResponseWriter, r *http.Request) {
 	pg, a, ok := s.agentByKey(w, r)
 	if !ok {
@@ -608,7 +648,7 @@ func (s *Server) pgResetPrompt(w http.ResponseWriter, r *http.Request) {
 	}
 	tmpl, has := agent.BuiltinPromptSeeds()[a.Key]
 	if !has {
-		writeErr(w, 400, errMgmtNoBuiltinPrompt)
+		writeErr(w, 400, "this agent has no built-in default prompt to restore")
 		return
 	}
 	ver, err := pg.ResetPromptToDefault(a.ID, tmpl)
@@ -631,7 +671,7 @@ func (s *Server) pgSaveWrapup(w http.ResponseWriter, r *http.Request) {
 		Prompt   string `json:"prompt"`
 		MaxTurns *int   `json:"max_turns"`
 	}
-	if err := decode(r, &body); err != nil {
+	if err := decode(w, r, &body); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -640,10 +680,7 @@ func (s *Server) pgSaveWrapup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if body.MaxTurns != nil {
-		n := *body.MaxTurns
-		if n < 0 {
-			n = 0
-		}
+		n := max(*body.MaxTurns, 0)
 		if err := pg.SetAgentWrapupMaxTurns(a.Key, n); err != nil {
 			writeErr(w, 500, err.Error())
 			return
@@ -685,16 +722,13 @@ func (s *Server) pgSaveTaskTimeoutWrapup(w http.ResponseWriter, r *http.Request)
 		Prompt   string `json:"prompt"`
 		MaxTurns *int   `json:"max_turns"`
 	}
-	if err := decode(r, &body); err != nil {
+	if err := decode(w, r, &body); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	turns := a.TaskTimeoutWrapupMaxTurns // 未传则保留原值
+	turns := a.TaskTimeoutWrapupMaxTurns // keep the existing value when not provided
 	if body.MaxTurns != nil {
-		turns = *body.MaxTurns
-		if turns < 0 {
-			turns = 0
-		}
+		turns = max(*body.MaxTurns, 0)
 	}
 	if err := pg.SetAgentTaskTimeoutWrapup(a.Key, body.Prompt, turns); err != nil {
 		writeErr(w, 500, err.Error())
@@ -755,7 +789,7 @@ func (s *Server) pgPreviewPrompt(w http.ResponseWriter, r *http.Request) {
 		Template string            `json:"template"`
 		Sample   map[string]string `json:"sample"`
 	}
-	_ = decode(r, &body)
+	_ = decode(w, r, &body)
 	vars, _ := pg.PromptVars(a.ID)
 	if body.Template == "" {
 		body.Template, _ = pg.CurrentPrompt(a.ID)
@@ -790,7 +824,7 @@ func (s *Server) pgSetAgentVisibility(w http.ResponseWriter, r *http.Request) {
 		MCP   []int64  `json:"mcp"`
 		Skill []string `json:"skill"`
 	}
-	if err := decode(r, &body); err != nil {
+	if err := decode(w, r, &body); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -805,7 +839,7 @@ func (s *Server) pgSetAgentVisibility(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-// ---------- tools (内置工具目录) ----------
+// ---------- tools (built-in tool catalog) ----------
 
 func (s *Server) pgListTools(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
@@ -820,11 +854,16 @@ func (s *Server) pgListTools(w http.ResponseWriter, r *http.Request) {
 	if ts == nil {
 		ts = []*db.Tool{}
 	}
+	for _, tool := range ts {
+		if !tool.System {
+			tool.Exec = maskToolExec(tool.Exec)
+		}
+	}
 	// Usage is best-effort decoration. Runtime tool resolution keeps using the plain
 	// catalog query, so agent assembly never pays for this aggregate.
 	counts, countErr := pg.ToolUsageCounts()
 	if countErr != nil {
-		log.Printf("[tools] 读取调用统计失败: %v", countErr)
+		slog.Warn("[tools] failed to read call stats", "err", countErr)
 	} else {
 		for _, tool := range ts {
 			tool.Calls = counts[tool.Key]
@@ -849,7 +888,7 @@ func (s *Server) pgUpdateTool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if cur == nil {
-		writeErr(w, 404, errMgmtToolNotFound+key)
+		writeErr(w, 404, "tool does not exist: "+key)
 		return
 	}
 	var body struct {
@@ -858,7 +897,7 @@ func (s *Server) pgUpdateTool(w http.ResponseWriter, r *http.Request) {
 		Agents      []string        `json:"agents"`
 		Enabled     bool            `json:"enabled"`
 	}
-	if err := decode(r, &body); err != nil {
+	if err := decode(w, r, &body); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -871,7 +910,7 @@ func (s *Server) pgUpdateTool(w http.ResponseWriter, r *http.Request) {
 }
 
 // pgResetTool overwrites a tool row with its code-defined defaults (description,
-// schema, agent binding) and re-enables it — the explicit "恢复默认" action, since
+// schema, agent binding) and re-enables it — the explicit "restore defaults" action, since
 // startup seeding is first-insert-only and never overwrites edits.
 func (s *Server) pgResetTool(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
@@ -906,7 +945,7 @@ func (s *Server) pgResetTool(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"ok": true})
 		return
 	}
-	writeErr(w, 404, errMgmtNotBuiltinTool+key)
+	writeErr(w, 404, "not a built-in tool, or does not exist: "+key)
 }
 
 // ---------- mcp ----------
@@ -924,7 +963,98 @@ func (s *Server) pgListMCP(w http.ResponseWriter, r *http.Request) {
 	if ms == nil {
 		ms = []*db.MCPServer{}
 	}
+	for _, m := range ms {
+		m.Env = maskMCPEnv(m.Env)
+	}
 	writeJSON(w, 200, map[string]any{"servers": ms})
+}
+
+// maskedSecret is what a response shows for a stored secret such as a proxy
+// URL: the whole value is replaced by the placeholder, "" stays "".
+func maskedSecret(v string) string {
+	if v == "" {
+		return ""
+	}
+	return notify.MaskedPrefix
+}
+
+// isMaskedSecret reports a placeholder sent back on write: keep the stored value.
+func isMaskedSecret(v string) bool { return notify.IsMasked(strings.TrimSpace(v)) }
+
+// keepIfMasked turns a placeholder in an optional field into nil (keep).
+func keepIfMasked(v *string) *string {
+	if v != nil && isMaskedSecret(*v) {
+		return nil
+	}
+	return v
+}
+
+// maskMCPEnv replaces every non-empty env value (API keys, auth headers) with
+// notify.MaskedPrefix so the API never returns it in clear.
+func maskMCPEnv(raw json.RawMessage) json.RawMessage {
+	var env map[string]any
+	if json.Unmarshal(raw, &env) != nil || env == nil {
+		return json.RawMessage(`{}`)
+	}
+	for k, v := range env {
+		if v != "" {
+			env[k] = notify.MaskedPrefix
+		}
+	}
+	out, _ := json.Marshal(env)
+	return out
+}
+
+// unmaskMCPEnv puts the stored value back for every env key sent as the mask,
+// so a client echoing the list response never overwrites the stored secret.
+// As in notify.PrepareConfigUpdate, a stored secret is only kept for the
+// destination it was configured for: when transport, command, args or url
+// change, every env value must be re-entered (or cleared) explicitly.
+func unmaskMCPEnv(pg *db.DB, m *db.MCPServer) error {
+	var env, storedEnv map[string]any
+	if json.Unmarshal(m.Env, &env) != nil {
+		return nil // not an object: SaveMCP stores or rejects it as before
+	}
+	all, err := pg.ListMCP()
+	if err != nil {
+		return err
+	}
+	var stored *db.MCPServer
+	for _, cur := range all {
+		if m.ID != 0 && cur.ID == m.ID {
+			stored = cur
+			_ = json.Unmarshal(cur.Env, &storedEnv)
+		}
+	}
+	moved := stored != nil && (stored.Transport != m.Transport || stored.Command != m.Command ||
+		stored.URL != m.URL || canonicalMCPArgs(stored.Args) != canonicalMCPArgs(m.Args))
+	for k, v := range env {
+		if s, ok := v.(string); ok && notify.IsMasked(s) {
+			old, ok := storedEnv[k]
+			if !ok {
+				return fmt.Errorf("env %q: masked value but nothing stored to keep", k)
+			}
+			if moved {
+				return fmt.Errorf("the MCP destination (transport, command, args or url) changed: re-enter the env values (%q is masked) or clear them; stored secrets are not sent to a new destination", k)
+			}
+			env[k] = old
+		}
+	}
+	m.Env, err = json.Marshal(env)
+	return err
+}
+
+// canonicalMCPArgs normalizes args JSON for comparison; empty means [] as in SaveMCP.
+func canonicalMCPArgs(raw json.RawMessage) string {
+	var v any
+	if len(raw) == 0 || string(raw) == "null" {
+		return "[]"
+	}
+	if json.Unmarshal(raw, &v) != nil {
+		return string(raw)
+	}
+	out, _ := json.Marshal(v)
+	return string(out)
 }
 
 func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
@@ -933,11 +1063,15 @@ func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var m db.MCPServer
-	if err := decode(r, &m); err != nil {
+	if err := decode(w, r, &m); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
 	isNew := m.ID == 0
+	if err := unmaskMCPEnv(pg, &m); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
 	id, err := pg.SaveMCP(&m)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -950,7 +1084,7 @@ func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
 		m.ID = id
 		ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 		if derr := s.discoverAndCacheMCP(ctx, &m); derr != nil {
-			log.Printf("[mcp] %s 添加后工具发现失败: %v", m.Name, derr)
+			slog.Error("[mcp] tool discovery failed after adding mcp", "mcp", m.Name, "err", derr)
 		}
 		cancel()
 	}
@@ -991,13 +1125,13 @@ func (s *Server) pgRefreshMCP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if target == nil {
-		writeErr(w, 404, errMgmtMCPNotFound)
+		writeErr(w, 404, "MCP does not exist")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
 	if err := s.discoverAndCacheMCP(ctx, target); err != nil {
-		writeErr(w, 502, errMgmtToolDiscoverFail+err.Error())
+		writeErr(w, 502, "tool discovery failed: "+err.Error())
 		return
 	}
 	tools, _ := pg.MCPToolsDetailed(id)
@@ -1022,7 +1156,7 @@ func (s *Server) pgMCPTools(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"tools": tools})
 }
 
-// ---------- skills (文件系统) ----------
+// ---------- skills (filesystem) ----------
 
 type skillFileNode struct {
 	Name          string   `json:"name"`
@@ -1041,7 +1175,7 @@ type skillFileNode struct {
 
 func (s *Server) fsListSkills(w http.ResponseWriter, r *http.Request) {
 	_ = os.MkdirAll(s.skillDir, 0o755)
-	allReg, _ := skill.LoadDir(s.skillDir)
+	allReg, _ := loadSkillsConfined(s.skillDir)
 	metaByDir := map[string]skill.Skill{}
 	if allReg != nil {
 		for _, sk := range allReg.List() {
@@ -1052,7 +1186,7 @@ func (s *Server) fsListSkills(w http.ResponseWriter, r *http.Request) {
 	}
 	entries, err := os.ReadDir(s.skillDir)
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		writeErr(w, 500, safeFSErr(err))
 		return
 	}
 	// Usage is best-effort decoration: a ledger read failure leaves the counts at
@@ -1061,7 +1195,7 @@ func (s *Server) fsListSkills(w http.ResponseWriter, r *http.Request) {
 	if s.m.pg != nil {
 		stats, err := s.m.pg.SkillStats()
 		if err != nil {
-			log.Printf("[skills] 读取调用统计失败: %v", err)
+			slog.Warn("[skills] failed to read call stats", "err", err)
 		}
 		for _, st := range stats {
 			statBySkill[st.Skill] = st
@@ -1100,13 +1234,14 @@ func (s *Server) fsSkillUsage(w http.ResponseWriter, r *http.Request) {
 	}
 	name := r.PathValue("name")
 	if !validSkillName(name) {
-		writeErr(w, 400, errMgmtSkillNameInvalid)
+		writeErr(w, 400, "illegal skill name")
 		return
 	}
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	calls, err := pg.RecentSkillCalls(name, limit)
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		slog.Error("[skills] failed to read recent calls", "skill", name, "err", err)
+		writeErr(w, 500, "failed to load skill usage")
 		return
 	}
 	writeJSON(w, 200, map[string]any{"calls": calls})
@@ -1122,7 +1257,8 @@ func (s *Server) fsMissingSkills(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	missing, err := pg.MissingSkillStats(limit)
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		slog.Error("[skills] failed to read missing stats", "err", err)
+		writeErr(w, 500, "failed to load missing skills")
 		return
 	}
 	writeJSON(w, 200, map[string]any{"missing": missing})
@@ -1148,7 +1284,7 @@ func (s *Server) fsCreateSkill(w http.ResponseWriter, r *http.Request) {
 		MCPs          []string `json:"mcps"`          // optional; MCP servers this skill unlocks
 		Instructions  string   `json:"instructions"`  // optional; scaffolded if empty
 	}
-	if err := decode(r, &body); err != nil {
+	if err := decode(w, r, &body); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -1160,13 +1296,18 @@ func (s *Server) fsCreateSkill(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "description is required")
 		return
 	}
-	skillPath := filepath.Join(s.skillDir, body.Name)
-	if _, err := os.Stat(skillPath); err == nil {
+	dirCP, err := resolveSkillDir(s.skillDir, body.Name)
+	if err != nil {
+		writeErr(w, 400, "invalid path")
+		return
+	}
+	if dirCP.exists {
 		writeErr(w, 409, "skill already exists")
 		return
 	}
+	skillPath := filepath.Join(s.skillDir, body.Name)
 	if err := os.MkdirAll(skillPath, 0o755); err != nil {
-		writeErr(w, 500, err.Error())
+		writeErr(w, 500, safeFSErr(err))
 		return
 	}
 	// Build a spec-compliant SKILL.md (agentskills.io format):
@@ -1175,17 +1316,21 @@ func (s *Server) fsCreateSkill(w http.ResponseWriter, r *http.Request) {
 	//   Markdown body:    step-by-step instructions
 	var sb strings.Builder
 	sb.WriteString("---\n")
-	fmt.Fprintf(&sb, "name: %s\n", body.Name)
-	fmt.Fprintf(&sb, "description: %s\n", body.Description)
+	fmt.Fprintf(&sb, "name: %s\n", yamlScalar(body.Name))
+	fmt.Fprintf(&sb, "description: %s\n", yamlScalar(body.Description))
 	if body.License != "" {
-		fmt.Fprintf(&sb, "license: %s\n", body.License)
+		fmt.Fprintf(&sb, "license: %s\n", yamlScalar(body.License))
 	}
 	if body.Compatibility != "" {
-		fmt.Fprintf(&sb, "compatibility: %s\n", body.Compatibility)
+		fmt.Fprintf(&sb, "compatibility: %s\n", yamlScalar(body.Compatibility))
 	}
 	// mcps: MCP servers this skill unlocks on load (skill-gated deferred tools).
 	if mcps := cleanStrs(body.MCPs); len(mcps) > 0 {
-		fmt.Fprintf(&sb, "mcps: %s\n", strings.Join(mcps, ", "))
+		quoted := make([]string, len(mcps))
+		for i, m := range mcps {
+			quoted[i] = yamlScalar(m)
+		}
+		fmt.Fprintf(&sb, "mcps: %s\n", strings.Join(quoted, ", "))
 	}
 	sb.WriteString("---\n")
 	if strings.TrimSpace(body.Instructions) != "" {
@@ -1198,7 +1343,15 @@ func (s *Server) fsCreateSkill(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := os.WriteFile(filepath.Join(skillPath, "SKILL.md"), []byte(sb.String()), 0o644); err != nil {
 		_ = os.RemoveAll(skillPath)
-		writeErr(w, 500, err.Error())
+		writeErr(w, 500, safeFSErr(err))
+		return
+	}
+	// Verify with the real parser: a description containing ": " (or any value that
+	// is not plain-safe YAML) used to break the whole frontmatter silently, leaving
+	// a skill whose fields were all empty and whose name came from the directory.
+	if err := verifySkillFile(skillPath, body.Name, cleanStrs(body.MCPs)); err != nil {
+		_ = os.RemoveAll(skillPath)
+		writeErr(w, 400, "generated SKILL.md does not round-trip through the skill parser: "+err.Error())
 		return
 	}
 	writeJSON(w, 201, map[string]any{"name": body.Name})
@@ -1221,14 +1374,26 @@ func (s *Server) fsUpdateSkillMeta(w http.ResponseWriter, r *http.Request) {
 		License       *string   `json:"license"`
 		Compatibility *string   `json:"compatibility"`
 	}
-	if err := decode(r, &body); err != nil {
+	if err := decode(w, r, &body); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	skillMD := filepath.Join(s.skillDir, name, "SKILL.md")
-	raw, err := os.ReadFile(skillMD)
+	skillExists, cp, err := resolveSkillFile(s.skillDir, name, "SKILL.md")
 	if err != nil {
+		writeErr(w, 400, "invalid path")
+		return
+	}
+	if !skillExists || !cp.exists {
 		writeErr(w, 404, "skill not found")
+		return
+	}
+	raw, err := os.ReadFile(cp.realPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			writeErr(w, 404, "skill not found")
+			return
+		}
+		writeErr(w, 500, safeFSErr(err))
 		return
 	}
 	updated, err := rewriteSkillFrontmatter(raw, body.MCPs, body.Description, body.License, body.Compatibility)
@@ -1236,11 +1401,59 @@ func (s *Server) fsUpdateSkillMeta(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if err := os.WriteFile(skillMD, updated, 0o644); err != nil {
-		writeErr(w, 500, err.Error())
+	if err := os.WriteFile(cp.realPath, updated, 0o644); err != nil {
+		writeErr(w, 500, safeFSErr(err))
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// yamlScalar renders one frontmatter scalar so the emitted YAML is valid by
+// construction: plain-safe tokens stay bare, everything else is single-quoted
+// with internal quotes doubled (YAML single-quote escaping).
+func yamlScalar(s string) string {
+	if s != "" && !strings.ContainsAny(s, ":#{}[]&*!|>'\"%@`,\n") && !strings.HasPrefix(s, " ") && !strings.HasSuffix(s, " ") {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
+// verifySkillFile re-loads a written SKILL.md with the real skill parser and
+// asserts the name and the mcps list survived the round trip.
+func verifySkillFile(skillPath, wantName string, wantMCPs []string) error {
+	reg, err := loadSkillsConfined(skillPath)
+	if err != nil {
+		return fmt.Errorf("load: %s", safeFSErr(err))
+	}
+	for _, s := range reg.List() {
+		if s.Dir == "" {
+			continue
+		}
+		if s.Name != wantName {
+			return fmt.Errorf("parsed name %q != written %q (frontmatter did not parse; the name fell back to the directory)", s.Name, wantName)
+		}
+		if len(wantMCPs) > 0 && len(s.MCPs) != len(wantMCPs) {
+			return fmt.Errorf("parsed mcps %v != written %v", s.MCPs, wantMCPs)
+		}
+		return nil
+	}
+	return fmt.Errorf("no skill loaded from %s", filepath.Base(skillPath))
+}
+
+// warnBrokenSkills logs skills whose parsed name does not match their directory
+// name: the signature of frontmatter that failed to parse and silently fell back
+// (fields empty, mcps gate lost). Best-effort, startup only.
+func warnBrokenSkills(dir string) {
+	reg, err := loadSkillsConfined(dir)
+	if err != nil {
+		return
+	}
+	for _, s := range reg.List() {
+		if s.Dir == "" || s.Name == filepath.Base(s.Dir) {
+			continue
+		}
+		slog.Warn("[skill] frontmatter did not parse (loaded under directory name; fix YAML in SKILL.md)", "skill", s.Name, "path", filepath.Join(s.Dir, "SKILL.md"))
+	}
 }
 
 // rewriteSkillFrontmatter parses the SKILL.md YAML frontmatter and replaces the
@@ -1265,8 +1478,8 @@ func rewriteSkillFrontmatter(content []byte, mcps *[]string, description, licens
 	type kv struct{ k, v string }
 	var pairs []kv
 	for _, l := range lines[1:fmEnd] {
-		if idx := strings.IndexByte(l, ':'); idx >= 0 {
-			pairs = append(pairs, kv{strings.TrimSpace(l[:idx]), strings.TrimSpace(l[idx+1:])})
+		if before, after, ok := strings.Cut(l, ":"); ok {
+			pairs = append(pairs, kv{strings.TrimSpace(before), strings.TrimSpace(after)})
 		} else if strings.TrimSpace(l) != "" {
 			pairs = append(pairs, kv{"", l}) // preserve non-key lines verbatim
 		}
@@ -1278,11 +1491,11 @@ func rewriteSkillFrontmatter(content []byte, mcps *[]string, description, licens
 		}
 		for i, p := range pairs {
 			if p.k == key {
-				pairs[i].v = strings.TrimSpace(*val)
+				pairs[i].v = yamlScalar(strings.TrimSpace(*val))
 				return
 			}
 		}
-		pairs = append(pairs, kv{key, strings.TrimSpace(*val)})
+		pairs = append(pairs, kv{key, yamlScalar(strings.TrimSpace(*val))})
 	}
 	applyStr("description", description)
 	applyStr("license", license)
@@ -1298,7 +1511,11 @@ func rewriteSkillFrontmatter(content []byte, mcps *[]string, description, licens
 		}
 		pairs = filtered
 		if len(cleaned) > 0 {
-			pairs = append(pairs, kv{"mcps", strings.Join(cleaned, ", ")})
+			quoted := make([]string, len(cleaned))
+			for i, m := range cleaned {
+				quoted[i] = yamlScalar(m)
+			}
+			pairs = append(pairs, kv{"mcps", strings.Join(quoted, ", ")})
 		}
 	}
 	// Reconstruct
@@ -1344,7 +1561,7 @@ func skillNameFromFrontmatter(md []byte) string {
 		}
 		if inFM && strings.HasPrefix(t, "name:") {
 			v := strings.TrimSpace(strings.TrimPrefix(t, "name:"))
-			return strings.Trim(v, `"'`) // name: "中文技能" 也认
+			return strings.Trim(v, `"'`) // a quoted Chinese name is accepted too
 		}
 	}
 	return ""
@@ -1360,7 +1577,7 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxSkillZipBytes)
 	file, hdr, err := r.FormFile("file")
 	if err != nil {
-		writeErr(w, 400, errMgmtSkillNoFile)
+		writeErr(w, 400, "missing upload file (form field file) or size limit exceeded")
 		return
 	}
 	defer file.Close()
@@ -1374,7 +1591,7 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	// entries carry UTF-8-decoded names (GBK 包也能读) and exclude archiver junk.
+	// entries carry UTF-8-decoded names (GBK archives can be read too) and exclude archiver junk.
 	entriesAll := skillZipEntries(zr)
 	if err := checkSkillZipMethods(entriesAll); err != nil {
 		writeErr(w, 400, err.Error())
@@ -1393,7 +1610,7 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if skillMD == nil {
-		writeErr(w, 400, errMgmtSkillNoMDInZip)
+		writeErr(w, 400, "SKILL.md not found in the archive")
 		return
 	}
 	root := path.Dir(skillMD.name) // "." when SKILL.md is at the zip root
@@ -1405,7 +1622,7 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 	// derive + validate the skill name from the SKILL.md frontmatter.
 	md, err := readZipEntry(skillMD.f)
 	if err != nil {
-		writeErr(w, 400, errMgmtSkillReadMDFail+err.Error())
+		writeErr(w, 400, "failed to read SKILL.md: "+err.Error())
 		return
 	}
 	name := skillNameFromFrontmatter(md)
@@ -1417,14 +1634,20 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 		name = strings.TrimSuffix(base, path.Ext(base))
 	}
 	if !validSkillName(name) {
-		writeErr(w, 400, errMgmtSkillNamePre+name+errMgmtSkillNamePost)
+		writeErr(w, 400, "invalid skill name (taken from the name field of SKILL.md): "+name+
+			"(max 64 chars, starts with a letter, only lowercase letters/digits/hyphens or non-ASCII letters such as Chinese, no spaces, dots, or path separators)")
 		return
 	}
 
+	dirCP, err := resolveSkillDir(s.skillDir, name)
+	if err != nil {
+		writeErr(w, 400, "invalid path")
+		return
+	}
 	skillPath := filepath.Join(s.skillDir, name)
 	overwrite := r.URL.Query().Get("overwrite") == "true"
-	if _, err := os.Stat(skillPath); err == nil && !overwrite {
-		writeErr(w, 409, errMgmtSkillExistsPre+name+errMgmtSkillExistsPost)
+	if dirCP.exists && !overwrite {
+		writeErr(w, 409, "skill already exists: "+name+" (retry after confirming if you want to overwrite)")
 		return
 	}
 
@@ -1452,15 +1675,15 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 		}
 		clean, msg := skillRelPath(rel)
 		if msg != "" {
-			writeErr(w, 400, errMgmtSkillZipBadPath+e.name+": "+msg)
+			writeErr(w, 400, "archive contains an illegal path "+e.name+": "+msg)
 			return
 		}
 		if entries++; entries > maxSkillEntries {
-			writeErr(w, 400, errMgmtSkillZipTooMany)
+			writeErr(w, 400, "too many files in the archive")
 			return
 		}
 		if f.UncompressedSize64 > maxSkillFileBytes {
-			writeErr(w, 400, errMgmtSkillFileTooLarge+rel)
+			writeErr(w, 400, "file too large: "+rel)
 			return
 		}
 		dst := filepath.Join(tmp, clean)
@@ -1488,12 +1711,12 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 		}
 		total += n
 		if total > maxSkillTotalBytes {
-			writeErr(w, 400, errMgmtSkillZipTooLarge)
+			writeErr(w, 400, "archive too large after extraction")
 			return
 		}
 	}
 	if _, err := os.Stat(filepath.Join(tmp, "SKILL.md")); err != nil {
-		writeErr(w, 400, errMgmtSkillNoMDAfter)
+		writeErr(w, 400, "SKILL.md missing after extraction")
 		return
 	}
 
@@ -1501,7 +1724,7 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 		_ = os.RemoveAll(skillPath)
 	}
 	if err := os.Rename(tmp, skillPath); err != nil {
-		writeErr(w, 500, errMgmtSkillInstallFail+err.Error())
+		writeErr(w, 500, "installation failed: "+err.Error())
 		return
 	}
 	writeJSON(w, 201, map[string]any{"name": name, "files": entries})
@@ -1528,13 +1751,20 @@ func (s *Server) fsDeleteSkill(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid skill name")
 		return
 	}
+	dirCP, err := resolveSkillDir(s.skillDir, name)
+	if err != nil {
+		writeErr(w, 400, "invalid path")
+		return
+	}
 	if err := pg.DeleteSkillVisibility(name); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	if err := os.RemoveAll(filepath.Join(s.skillDir, name)); err != nil {
-		writeErr(w, 500, err.Error())
-		return
+	if dirCP.exists {
+		if err := os.RemoveAll(dirCP.entryPath); err != nil {
+			writeErr(w, 500, safeFSErr(err))
+			return
+		}
 	}
 	writeJSON(w, 200, map[string]any{"deleted": name})
 }
@@ -1548,7 +1778,7 @@ func (s *Server) fsDeleteSkill(w http.ResponseWriter, r *http.Request) {
 const skillPathBlocked = `\%#?*:"<>|`
 
 // skillPathRune reports whether r may appear in a client-supplied skill path.
-// It is a blacklist over Unicode rather than an ASCII whitelist so that 中文 (and any
+// It is a blacklist over Unicode rather than an ASCII whitelist so that Chinese (and any
 // other script) file names work, while everything that makes path validation hard is
 // still refused: control/format characters, look-alike whitespace, separators.
 func skillPathRune(r rune) bool {
@@ -1558,9 +1788,9 @@ func skillPathRune(r rune) bool {
 	case strings.ContainsRune(skillPathBlocked, r):
 		return false
 	case unicode.Is(unicode.Cf, r), unicode.Is(unicode.Co, r), unicode.Is(unicode.Cs, r):
-		return false // zero-width joiners, bidi overrides (RLO 文件名伪装), private use
+		return false // zero-width joiners, bidi overrides (RLO filename spoofing), private use
 	case r != ' ' && unicode.IsSpace(r):
-		return false // NBSP / 全角空格 之类：看着是空格，其实不是
+		return false // NBSP / full-width spaces and the like: they look like a space but are not
 	}
 	return true
 }
@@ -1592,15 +1822,14 @@ func skillRelPath(file string) (string, string) {
 		return "", "invalid path: '..' not allowed"
 	}
 	// 3. Reject leading slash and empty segments (double slash).
-	//    Leading slash would survive path.Clean as an absolute path.
+	//    Leading slash would survive filepath.Clean as an absolute path.
 	if strings.HasPrefix(file, "/") || strings.Contains(file, "//") {
 		return "", "invalid path: must be relative with no empty segments"
 	}
-	// 4. Normalize with the slash-only "path" package (not filepath) so the result keeps
-	//    '/' separators on Windows too: backslashes were already rejected by the character
-	//    check above, and every caller feeds the result into filepath.Join.
-	clean := path.Clean(file)
-	if clean == "." || path.IsAbs(clean) || strings.HasPrefix(clean, "..") {
+	// 4. Normalize and final safety re-check after Clean.
+	//    filepath.Clean removes redundant separators and resolves single dots.
+	clean := filepath.Clean(file)
+	if clean == "." || filepath.IsAbs(clean) || strings.HasPrefix(clean, "..") {
 		return "", "invalid path"
 	}
 	return clean, ""
@@ -1621,9 +1850,6 @@ func walkSkillFiles(root string) ([]string, error) {
 		if relErr != nil || rel == "." {
 			return nil
 		}
-		// Normalize to '/' so the frontend can round-trip these paths back through
-		// skillRelPath (which only accepts '/'), even on Windows.
-		rel = filepath.ToSlash(rel)
 		if d.IsDir() {
 			entries = append(entries, rel+"/")
 		} else {
@@ -1640,14 +1866,23 @@ func (s *Server) fsListFiles(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid skill name")
 		return
 	}
-	dirPath := filepath.Join(s.skillDir, name)
-	if _, err := os.Stat(dirPath); os.IsNotExist(err) {
+	dirCP, err := resolveSkillDir(s.skillDir, name)
+	if err != nil {
+		writeErr(w, 400, "invalid path")
+		return
+	}
+	if !dirCP.exists {
 		writeErr(w, 404, "skill not found")
 		return
 	}
-	files, err := walkSkillFiles(dirPath)
+	fi, err := os.Stat(dirCP.realPath)
+	if err != nil || !fi.IsDir() {
+		writeErr(w, 404, "skill not found")
+		return
+	}
+	files, err := walkSkillFiles(dirCP.realPath)
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		writeErr(w, 500, safeFSErr(err))
 		return
 	}
 	if files == nil {
@@ -1667,13 +1902,22 @@ func (s *Server) fsReadFile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, errMsg)
 		return
 	}
-	data, err := os.ReadFile(filepath.Join(s.skillDir, name, file))
+	skillExists, cp, err := resolveSkillFile(s.skillDir, name, file)
+	if err != nil {
+		writeErr(w, 400, "invalid path")
+		return
+	}
+	if !skillExists || !cp.exists {
+		writeErr(w, 404, "file not found")
+		return
+	}
+	data, err := os.ReadFile(cp.realPath)
 	if os.IsNotExist(err) {
 		writeErr(w, 404, "file not found")
 		return
 	}
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		writeErr(w, 500, safeFSErr(err))
 		return
 	}
 	writeJSON(w, 200, map[string]any{"content": string(data), "file": file})
@@ -1693,23 +1937,30 @@ func (s *Server) fsWriteFile(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Content string `json:"content"`
 	}
-	if err := decode(r, &body); err != nil {
+	if err := decode(w, r, &body); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	skillPath := filepath.Join(s.skillDir, name)
-	if _, err := os.Stat(skillPath); os.IsNotExist(err) {
+	skillExists, cp, err := resolveSkillFile(s.skillDir, name, file)
+	if err != nil {
+		writeErr(w, 400, "invalid path")
+		return
+	}
+	if !skillExists {
 		writeErr(w, 404, "skill not found")
 		return
 	}
-	fullPath := filepath.Join(skillPath, file)
-	// create parent subdirectory if needed (e.g. scripts/, references/, assets/)
-	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
-		writeErr(w, 500, err.Error())
+	if cp.realPath == cp.realRoot {
+		writeErr(w, 400, "invalid path")
 		return
 	}
-	if err := os.WriteFile(fullPath, []byte(body.Content), 0o644); err != nil {
-		writeErr(w, 500, err.Error())
+	// create parent subdirectory if needed (e.g. scripts/, references/, assets/)
+	if err := os.MkdirAll(filepath.Dir(cp.realPath), 0o755); err != nil {
+		writeErr(w, 500, safeFSErr(err))
+		return
+	}
+	if err := os.WriteFile(cp.realPath, []byte(body.Content), 0o644); err != nil {
+		writeErr(w, 500, safeFSErr(err))
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
@@ -1724,7 +1975,7 @@ func (s *Server) fsCreateDir(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Path string `json:"path"`
 	}
-	if err := decode(r, &body); err != nil {
+	if err := decode(w, r, &body); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -1733,13 +1984,21 @@ func (s *Server) fsCreateDir(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, errMsg)
 		return
 	}
-	skillPath := filepath.Join(s.skillDir, name)
-	if _, err := os.Stat(skillPath); os.IsNotExist(err) {
+	skillExists, cp, err := resolveSkillFile(s.skillDir, name, dir)
+	if err != nil {
+		writeErr(w, 400, "invalid path")
+		return
+	}
+	if !skillExists {
 		writeErr(w, 404, "skill not found")
 		return
 	}
-	if err := os.MkdirAll(filepath.Join(skillPath, dir), 0o755); err != nil {
-		writeErr(w, 500, err.Error())
+	if cp.realPath == cp.realRoot {
+		writeErr(w, 400, "invalid path")
+		return
+	}
+	if err := os.MkdirAll(cp.realPath, 0o755); err != nil {
+		writeErr(w, 500, safeFSErr(err))
 		return
 	}
 	writeJSON(w, 201, map[string]any{"dir": dir})
@@ -1756,13 +2015,21 @@ func (s *Server) fsDeletePath(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, errMsg)
 		return
 	}
-	fullPath := filepath.Join(s.skillDir, name, file)
-	if _, err := os.Stat(fullPath); os.IsNotExist(err) {
+	skillExists, cp, err := resolveSkillFile(s.skillDir, name, file)
+	if err != nil {
+		writeErr(w, 400, "invalid path")
+		return
+	}
+	if !skillExists || !cp.exists {
 		writeErr(w, 404, "not found")
 		return
 	}
-	if err := os.RemoveAll(fullPath); err != nil {
-		writeErr(w, 500, err.Error())
+	if cp.realPath == cp.realRoot {
+		writeErr(w, 400, "invalid path")
+		return
+	}
+	if err := os.RemoveAll(cp.entryPath); err != nil {
+		writeErr(w, 500, safeFSErr(err))
 		return
 	}
 	writeJSON(w, 200, map[string]any{"deleted": file})
@@ -1777,7 +2044,8 @@ func (s *Server) pgSkillVisibility(w http.ResponseWriter, r *http.Request) {
 	}
 	agents, err := pg.SkillAgents(r.PathValue("name"))
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		slog.Error("[skills] failed to read visibility", "skill", r.PathValue("name"), "err", err)
+		writeErr(w, 500, "failed to load skill visibility")
 		return
 	}
 	writeJSON(w, 200, map[string]any{"agents": idStrings(agents)})
@@ -1793,12 +2061,13 @@ func (s *Server) pgToggleSkillVisibility(w http.ResponseWriter, r *http.Request)
 		SkillName string `json:"skill_name"`
 		Visible   bool   `json:"visible"`
 	}
-	if err := decode(r, &body); err != nil {
+	if err := decode(w, r, &body); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
 	if err := pg.ToggleSkillVisibility(body.AgentID, body.SkillName, body.Visible); err != nil {
-		writeErr(w, 500, err.Error())
+		slog.Error("[skills] failed to toggle visibility", "skill", body.SkillName, "err", err)
+		writeErr(w, 500, "failed to update skill visibility")
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
@@ -1831,7 +2100,7 @@ func (s *Server) pgToggleVisibility(w http.ResponseWriter, r *http.Request) {
 		ResourceID int64  `json:"resource_id"`
 		Visible    bool   `json:"visible"`
 	}
-	if err := decode(r, &body); err != nil {
+	if err := decode(w, r, &body); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -1869,24 +2138,160 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	// would get wrong — legacy/partial clients that never send it stay streaming.
 	var body struct {
 		db.LLMProfile
-		APIKey    string `json:"api_key"`
-		Streaming *bool  `json:"streaming"`
+		SessionHeaderKey    *string `json:"session_header_key"`
+		SessionHeaderMode   *string `json:"session_header_mode"`
+		SessionRecoveryMode *string `json:"session_recovery_mode"`
+		PromptCacheKeyMode  *string `json:"prompt_cache_key_mode"`
+		APIKey              string  `json:"api_key"`
+		CustomHeaders       string  `json:"custom_headers"`
+		ClearCustomHeaders  bool    `json:"clear_custom_headers"`
+		Streaming           *bool   `json:"streaming"`
+		// Prices shadow the embedded fields so an omitted one keeps the stored
+		// value instead of resetting it to 0 (every save rewrites all four).
+		PriceInputPerM      *float64 `json:"price_input_per_m"`
+		PriceOutputPerM     *float64 `json:"price_output_per_m"`
+		PriceCacheReadPerM  *float64 `json:"price_cache_read_per_m"`
+		PriceCacheWritePerM *float64 `json:"price_cache_write_per_m"`
 	}
-	if err := decode(r, &body); err != nil {
+	if err := decode(w, r, &body); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
 	p := body.LLMProfile
 	p.APIKey = body.APIKey
+	var stored *db.LLMProfile
+	if p.ID != 0 {
+		var err error
+		stored, err = pg.ProfileByID(p.ID)
+		if err != nil {
+			writeErr(w, 500, "load provider settings failed: "+err.Error())
+			return
+		}
+		if stored == nil {
+			writeErr(w, 404, "LLM profile not found")
+			return
+		}
+	}
+	key, opts, affinityErr := resolveAffinityInput(affinityInput{body.SessionHeaderKey, body.SessionHeaderMode, body.SessionRecoveryMode, body.PromptCacheKeyMode}, stored)
+	if affinityErr != nil {
+		writeErr(w, 400, affinityErr.Error())
+		return
+	}
+	p.SessionHeaderKey, p.Options = key, opts
+	if p.PromptCacheKeyMode == "session" && p.Format != "openai" && p.Format != "openai-responses" && p.Format != "ollama" {
+		writeErr(w, 400, "prompt_cache_key requires Chat Completions or Responses")
+		return
+	}
+	p.CustomHeaders = body.CustomHeaders
+	p.ClearCustomHeaders = body.ClearCustomHeaders
+	// The list returns the proxy masked: resolve it before comparing the
+	// credential route so an unchanged masked proxy keeps stored secrets while
+	// a newly supplied proxy triggers re-entry.
+	if isMaskedSecret(p.Proxy) {
+		stored, err := pg.ProfileByID(p.ID)
+		if p.ID == 0 || err != nil || stored == nil {
+			writeErr(w, 400, "proxy is a masked placeholder but no stored proxy to keep; enter the proxy or clear it")
+			return
+		}
+		p.Proxy = stored.Proxy
+	}
+	// A blank api_key keeps the stored key (db.SaveProfile). That key may only
+	// stay with the provider, endpoint and proxy it was saved for, whatever the
+	// format: a changed route needs the key entered again.
+	if p.ID != 0 {
+		stored, err := pg.ProfileByID(p.ID)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		if stored != nil && !sameLLMRoute(p.Format, p.BaseURL, p.Proxy, stored.Format, stored.BaseURL, stored.Proxy) {
+			if strings.TrimSpace(p.APIKey) == "" {
+				if p.Format == "bedrock-gateway" {
+					writeErr(w, 400, "enter the bearer token when changing the Bedrock gateway endpoint or proxy")
+					return
+				}
+				if stored.APIKey != "" {
+					writeErr(w, 400, "enter the API key when changing the provider, base URL or proxy; the saved key is only sent over the route it was saved for")
+					return
+				}
+			}
+			if p.Format == "bedrock-gateway" && p.CustomHeaders == "" {
+				p.ClearCustomHeaders = true
+			}
+		}
+	}
+	if p.Format == "bedrock-gateway" {
+		if _, err := agent.ParseBedrockGatewayHeaders(p.CustomHeaders); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+	} else if p.CustomHeaders != "" {
+		writeErr(w, 400, "custom headers require the Bedrock gateway format")
+		return
+	} else {
+		p.ClearCustomHeaders = true
+	}
 	p.Streaming = body.Streaming == nil || *body.Streaming
-	// 输出上限:负数无意义,归零(= 不发送该字段)。字段名开关只有 Chat Completions
-	// 用得上——anthropic 与 openai-responses 各自定死了字段名,存下来只会误导后续读者,
-	// 故非 openai 格式一律清空。未知取值同样清空,避免把 DB CHECK 的报错甩给用户。
+	// Output cap: negative values are meaningless, clamp to zero (= do not send the
+	// field). The field-name switch only matters for Chat Completions — anthropic and
+	// openai-responses hard-code their field names; storing it would only mislead later readers, so it is cleared for any non-openai format. Unknown values are cleared too, to avoid throwing DB CHECK errors at the user.
 	if p.MaxTokens < 0 {
 		p.MaxTokens = 0
 	}
+	// The profile loaded above also preserves omitted prices.
+	var old db.LLMProfile
+	if stored != nil {
+		old = *stored
+	}
+	price := func(in, out *float64, kept float64) {
+		switch {
+		case in != nil:
+			*out = max(*in, 0)
+		case stored != nil:
+			*out = kept
+		default:
+			*out = 0
+		}
+	}
+	price(body.PriceInputPerM, &p.PriceInputPerM, old.PriceInputPerM)
+	price(body.PriceOutputPerM, &p.PriceOutputPerM, old.PriceOutputPerM)
+	price(body.PriceCacheReadPerM, &p.PriceCacheReadPerM, old.PriceCacheReadPerM)
+	price(body.PriceCacheWritePerM, &p.PriceCacheWritePerM, old.PriceCacheWritePerM)
 	if p.Format != "openai" || p.MaxTokensField != llm.MaxTokensFieldCompletion {
 		p.MaxTokensField = ""
+	}
+	// Custom User-Agent: trim and reject control characters / over-long values so a
+	// bad value can never inject a header or bloat every request. "" = no override.
+	ua, err := agent.ValidateUserAgent(p.UserAgent)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	p.UserAgent = ua
+	// The endpoint and proxy pass the connection test's guard; the run-time
+	// client enforces it again on every request (guardModelConfig).
+	if err := s.checkModelRoute(r.Context(), agent.ConfigFrom(p.Format, p.Model, p.BaseURL, "", p.Proxy)); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	if p.Format == "bedrock-gateway" {
+		validate := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy)
+		validate.CustomHeaders = p.CustomHeaders
+		if p.ID != 0 {
+			stored, _ := pg.ProfileByID(p.ID)
+			if stored != nil && sameLLMRoute(p.Format, p.BaseURL, p.Proxy, stored.Format, stored.BaseURL, stored.Proxy) {
+				if validate.APIKey == "" {
+					validate.APIKey = stored.APIKey
+				}
+				if validate.CustomHeaders == "" && !p.ClearCustomHeaders {
+					validate.CustomHeaders = stored.CustomHeaders
+				}
+			}
+		}
+		if _, err := validate.NewProvider(); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
 	}
 	id, err := pg.SaveProfile(&p)
 	if err != nil {
@@ -1904,8 +2309,8 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"id": id})
 }
 
-// pgGetLLMRetryPolicy 返回全局重试策略(五层各自的次数+间隔)。未配置过 → 全零，
-// 前端把零显示成「默认」。
+// pgGetLLMRetryPolicy returns the global retry policy (per-layer counts +
+// intervals). Never configured → all zeros, which the frontend shows as "default".
 func (s *Server) pgGetLLMRetryPolicy(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -1914,16 +2319,16 @@ func (s *Server) pgGetLLMRetryPolicy(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, pg.LLMRetryPolicy())
 }
 
-// pgSaveLLMRetryPolicy 保存全局重试策略。三个「跟着端点走」的层(建连/空响应/同
-// provider 安全窗口)是 provider 的构建参数或调用参数，改完必须让缓存里的 provider
-// 重建；熔断参数则直接推给进程级 Registry。
+// pgSaveLLMRetryPolicy saves the global retry policy. The three per-endpoint layers
+// (connect / empty response / same-provider safety window) are provider build or
+// call parameters, so changing them requires rebuilding the cached providers; circuit-breaker parameters are pushed straight to the process-level Registry.
 func (s *Server) pgSaveLLMRetryPolicy(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
 		return
 	}
 	var pol db.LLMRetryPolicy
-	if err := decode(r, &pol); err != nil {
+	if err := decode(w, r, &pol); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -1946,11 +2351,11 @@ func (s *Server) pgDeleteProfile(w http.ResponseWriter, r *http.Request) {
 	if err := pg.DeleteProfileContext(r.Context(), id); err != nil {
 		switch {
 		case errors.Is(err, db.ErrActiveLLMProfileDelete):
-			writeErr(w, 409, errMgmtLLMActiveDelete)
+			writeErr(w, 409, "the currently active LLM profile cannot be deleted; activate another profile first")
 		case errors.Is(err, db.ErrLLMProfileReferencesChanged):
-			writeErr(w, 409, errMgmtLLMRefChanged)
+			writeErr(w, 409, "the LLM profile is being modified by a task or session; retry")
 		case errors.Is(err, context.DeadlineExceeded):
-			writeErr(w, 409, errMgmtLLMRefTimeout)
+			writeErr(w, 409, "timed out waiting for LLM profile references to be released; retry")
 		case errors.Is(err, db.ErrLLMProfileNotFound):
 			writeErr(w, 404, err.Error())
 		default:
@@ -1978,7 +2383,7 @@ func (s *Server) restoreTasksAfterProfileDelete(pg *db.DB) {
 				// paused task remains paused and terminal tasks remain immutable.
 				if !isTerminalStatus(task.lifecycleSnapshot().Status) && s.taskRuntimeAvailable(task, "planner", "worker") {
 					if _, reopenErr := task.Store.ReopenIntentsByBlockedReason(db.IntentBlockedLLMQuota); reopenErr != nil {
-						log.Printf("[llm-profile] task %s reopen quota-blocked intents after profile delete: %v", task.ID, reopenErr)
+						slog.Warn("[llm-profile] reopen quota-blocked intents failed after profile delete", "task_id", task.ID, "err", reopenErr)
 					}
 				}
 				task.Notify()
@@ -1995,7 +2400,7 @@ func (s *Server) pgActivateProfile(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		ID int64 `json:"id"`
 	}
-	if err := decode(r, &body); err != nil {
+	if err := decode(w, r, &body); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -2008,9 +2413,9 @@ func (s *Server) pgActivateProfile(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-// pgLLMPoolStatus reports the failover ("轮询") switches, the resolved chain order
+// pgLLMPoolStatus reports the failover ("round-robin") switches, the resolved chain order
 // and every profile's circuit-breaker state — what the LLM page renders as the
-// "轮询顺序" strip and the per-card health badges.
+// the "round-robin order" strip and the per-card health badges.
 func (s *Server) pgLLMPoolStatus(w http.ResponseWriter, r *http.Request) {
 	if s.pg(w) == nil {
 		return
@@ -2019,7 +2424,7 @@ func (s *Server) pgLLMPoolStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 // pgLLMPoolReset clears a tripped profile's circuit breaker so the next call
-// tries it again immediately ("立即恢复"). id=0 clears every profile.
+// tries it again immediately ("recover now"). id=0 clears every profile.
 func (s *Server) pgLLMPoolReset(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -2028,7 +2433,7 @@ func (s *Server) pgLLMPoolReset(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		ID int64 `json:"id"` // 0 / omitted = all
 	}
-	if err := decode(r, &body); err != nil {
+	if err := decode(w, r, &body); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -2042,36 +2447,483 @@ func (s *Server) pgLLMPoolReset(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, s.llmPoolStatus())
 }
 
+const maxModelRedirects = 5
+
+// LLMPrivateEndpointsEnv is an opt-in comma-separated allow-list of exact
+// host:port entries (for example "127.0.0.1:11434,host.docker.internal:11434")
+// that POST /api/llm/models may contact on loopback or private addresses.
+// Unset or empty enforces the strict public-only policy.
+const LLMPrivateEndpointsEnv = "ARTEX_LLM_PRIVATE_ENDPOINTS"
+
+type modelURLRefusalError struct {
+	msg string
+}
+
+func (e *modelURLRefusalError) Error() string { return e.msg }
+
+func normalizeModelHost(host string) (kind, normalized string, ok bool) {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return "", "", false
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return intercept.TargetIP, addr.Unmap().WithZone("").String(), true
+	}
+	t, ok := intercept.NormalizeTarget(host)
+	if !ok || t.Kind == intercept.TargetCIDR || t.Host == "" {
+		return "", "", false
+	}
+	return t.Kind, t.Host, true
+}
+
+func urlEffectivePort(u *url.URL) (int, bool) {
+	if p := u.Port(); p != "" {
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 1 || n > 65535 {
+			return 0, false
+		}
+		return n, true
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return 80, true
+	case "https":
+		return 443, true
+	default:
+		return 0, false
+	}
+}
+
+func parsePrivateModelEndpoints(raw string) map[string]bool {
+	out := map[string]bool{}
+	for entry := range strings.SplitSeq(raw, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		host, portStr, err := net.SplitHostPort(entry)
+		if err != nil {
+			continue
+		}
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			continue
+		}
+		_, normHost, ok := normalizeModelHost(host)
+		if !ok {
+			continue
+		}
+		out[net.JoinHostPort(normHost, strconv.Itoa(port))] = true
+	}
+	return out
+}
+
+func sameRedirectHost(a, b *url.URL) bool {
+	ha := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(a.Hostname())), ".")
+	hb := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(b.Hostname())), ".")
+	return ha != "" && ha == hb
+}
+
+// Ranges that are not public Internet addresses and that
+// intercept.IsNonPublicAddr does not cover. The shared ones are in use on
+// private networks (overlay networks, fake-IP resolvers), so an allow-listed
+// endpoint may sit there; the reserved ones are never a model endpoint.
+var (
+	modelSharedPrefixes = []netip.Prefix{
+		netip.MustParsePrefix("100.64.0.0/10"), // carrier-grade NAT (RFC 6598)
+		netip.MustParsePrefix("198.18.0.0/15"), // benchmarking (RFC 2544)
+	}
+	modelReservedPrefixes = []netip.Prefix{
+		netip.MustParsePrefix("192.0.0.0/24"), // IETF protocol assignments (RFC 6890)
+		netip.MustParsePrefix("240.0.0.0/4"),  // reserved, and the limited broadcast address
+	}
+	// IPv6 prefixes whose addresses reach the IPv4 host they embed. A DNS64
+	// resolver answers with NAT64 addresses for every IPv4-only name, so the
+	// prefixes are not blocked as a whole: the embedded address is judged.
+	modelNAT64Prefix = netip.MustParsePrefix("64:ff9b::/96") // the low 32 bits name an IPv4 host
+	model6to4Prefix  = netip.MustParsePrefix("2002::/16")    // bits 16 to 47 name an IPv4 host
+)
+
+// modelEmbeddedIPv4 returns the IPv4 address a NAT64 or 6to4 address embeds.
+func modelEmbeddedIPv4(addr netip.Addr) (netip.Addr, bool) {
+	b := addr.As16()
+	switch {
+	case modelNAT64Prefix.Contains(addr):
+		return netip.AddrFrom4([4]byte(b[12:16])), true
+	case model6to4Prefix.Contains(addr):
+		return netip.AddrFrom4([4]byte(b[2:6])), true
+	}
+	return netip.Addr{}, false
+}
+
+func prefixesContain(prefixes []netip.Prefix, addr netip.Addr) bool {
+	for _, p := range prefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) isBlockedModelAddr(addr netip.Addr, allowPrivate bool) bool {
+	if !addr.IsValid() {
+		return true
+	}
+	addr = addr.Unmap().WithZone("")
+	if v4, ok := modelEmbeddedIPv4(addr); ok {
+		addr = v4
+	}
+	if s != nil && s.allowLoopbackModels && addr.IsLoopback() {
+		return false
+	}
+	shared := prefixesContain(modelSharedPrefixes, addr)
+	if !intercept.IsNonPublicAddr(addr) && !shared && !prefixesContain(modelReservedPrefixes, addr) {
+		return false
+	}
+	if allowPrivate {
+		// Allow-listed self-hosted endpoints may resolve to loopback, RFC1918 /
+		// unique-local private addresses, or the shared ranges above, but never
+		// link-local, unspecified, multicast, reserved, or instance-metadata
+		// addresses (such as 169.254.169.254, 100.100.100.200 or fd00:ec2::254).
+		if addr.IsLoopback() {
+			return false
+		}
+		if (addr.IsPrivate() || shared) && intercept.ValidateExemptionHost(addr.String()) == nil {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) lookupModelIPs(ctx context.Context, host string) ([]netip.Addr, error) {
+	if s != nil && s.modelLookupIP != nil {
+		return s.modelLookupIP(ctx, host)
+	}
+	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+}
+
+type modelURLGuard struct {
+	s                *Server
+	privateEndpoints map[string]bool
+	mu               sync.Mutex
+	allowedDialAddrs map[string]bool
+}
+
+func newModelURLGuard(s *Server) *modelURLGuard {
+	return &modelURLGuard{
+		s:                s,
+		privateEndpoints: parsePrivateModelEndpoints(os.Getenv(LLMPrivateEndpointsEnv)),
+	}
+}
+
+func (g *modelURLGuard) allowDialAddr(addr netip.Addr, port int) {
+	if !addr.IsValid() || port < 1 || port > 65535 {
+		return
+	}
+	key := net.JoinHostPort(addr.Unmap().WithZone("").String(), strconv.Itoa(port))
+	g.mu.Lock()
+	if g.allowedDialAddrs == nil {
+		g.allowedDialAddrs = map[string]bool{}
+	}
+	g.allowedDialAddrs[key] = true
+	g.mu.Unlock()
+}
+
+func (g *modelURLGuard) isAllowedDialAddr(addr netip.Addr, port string) bool {
+	key := net.JoinHostPort(addr.Unmap().WithZone("").String(), port)
+	g.mu.Lock()
+	ok := g.allowedDialAddrs[key]
+	g.mu.Unlock()
+	return ok
+}
+
+func (g *modelURLGuard) blockDial(_, address string, _ syscall.RawConn) error {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return &modelURLRefusalError{msg: "target address is not allowed"}
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return &modelURLRefusalError{msg: "target address is not allowed"}
+	}
+	allowPrivate := g.isAllowedDialAddr(addr, port)
+	if g.s.isBlockedModelAddr(addr, allowPrivate) {
+		return &modelURLRefusalError{msg: "target address is not allowed"}
+	}
+	return nil
+}
+
+// validateURL validates a base_url candidate, proxy URL, or redirect target for
+// POST /api/llm/models. Only http and https URLs are permitted; hosts must
+// resolve strictly to public addresses unless their exact host:port is listed
+// in ARTEX_LLM_PRIVATE_ENDPOINTS. Errors never include resolved IP addresses.
+func (g *modelURLGuard) validateURL(ctx context.Context, rawURL, role string) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return nil, &modelURLRefusalError{msg: fmt.Sprintf("invalid %s URL", role)}
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return nil, &modelURLRefusalError{msg: fmt.Sprintf("%s URL must use http or https", role)}
+	}
+	if u.Opaque != "" {
+		return nil, &modelURLRefusalError{msg: fmt.Sprintf("invalid %s URL", role)}
+	}
+	port, ok := urlEffectivePort(u)
+	if !ok {
+		return nil, &modelURLRefusalError{msg: fmt.Sprintf("invalid %s URL", role)}
+	}
+	kind, normHost, ok := normalizeModelHost(u.Hostname())
+	if !ok {
+		return nil, &modelURLRefusalError{msg: fmt.Sprintf("invalid %s URL host", role)}
+	}
+	hostPort := net.JoinHostPort(normHost, strconv.Itoa(port))
+	allowPrivate := g.privateEndpoints[hostPort]
+
+	if kind == intercept.TargetIP {
+		addr, err := netip.ParseAddr(normHost)
+		if err != nil || g.s.isBlockedModelAddr(addr, allowPrivate) {
+			return nil, &modelURLRefusalError{msg: fmt.Sprintf("%s URL host is not allowed", role)}
+		}
+		if allowPrivate {
+			g.allowDialAddr(addr, port)
+		}
+		return u, nil
+	}
+	if !allowPrivate && !(g.s != nil && g.s.allowLoopbackModels) && (normHost == "localhost" || strings.HasSuffix(normHost, ".localhost")) {
+		return nil, &modelURLRefusalError{msg: fmt.Sprintf("%s URL host is not allowed", role)}
+	}
+	addrs, err := g.s.lookupModelIPs(ctx, normHost)
+	if err != nil || len(addrs) == 0 {
+		return nil, &modelURLRefusalError{msg: fmt.Sprintf("failed to resolve %s host", role)}
+	}
+	for _, addr := range addrs {
+		if g.s.isBlockedModelAddr(addr, allowPrivate) {
+			return nil, &modelURLRefusalError{msg: fmt.Sprintf("%s URL host is not allowed", role)}
+		}
+	}
+	if allowPrivate {
+		for _, addr := range addrs {
+			g.allowDialAddr(addr, port)
+		}
+	}
+	return u, nil
+}
+
+// allowDefaultOllama lets the guard dial the exact host:port of the built-in
+// Ollama default. That URL is code-owned, not caller input: caller-supplied
+// URLs are not relaxed.
+func (g *modelURLGuard) allowDefaultOllama() {
+	if du, err := url.Parse(agent.DefaultOllamaBaseURL); err == nil {
+		if addr, err := netip.ParseAddr(du.Hostname()); err == nil {
+			if port, ok := urlEffectivePort(du); ok {
+				g.allowDialAddr(addr, port)
+			}
+		}
+	}
+}
+
+// CheckRedirect is the CheckRedirect of a client dialing through the guard:
+// each redirect target is validated like the original URL. With an HTTP proxy
+// the proxy fetches the target itself, so the dial guard alone would not see it.
+func (g *modelURLGuard) CheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxModelRedirects {
+		return &modelURLRefusalError{msg: "too many redirects"}
+	}
+	if len(via) > 0 {
+		prev := via[len(via)-1].URL
+		prevScheme := strings.ToLower(prev.Scheme)
+		nextScheme := strings.ToLower(req.URL.Scheme)
+		if nextScheme != prevScheme {
+			if !(prevScheme == "http" && nextScheme == "https" && sameRedirectHost(prev, req.URL)) {
+				return &modelURLRefusalError{msg: "redirect scheme change is not allowed"}
+			}
+		}
+	}
+	if _, err := g.validateURL(req.Context(), req.URL.String(), "redirect"); err != nil {
+		return err
+	}
+	return nil
+}
+
+// modelTransport returns a transport that dials through the guard (every
+// connection, to the target or to the proxy, is checked on the address it
+// connects to), never reads the *_PROXY environment, and uses proxyURL when
+// non-nil. Shared by POST /api/llm/models and POST /api/llm/test.
+func (s *Server) modelTransport(guard *modelURLGuard, proxyURL *url.URL) *http.Transport {
+	var transport *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = base.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
+	transport.Proxy = nil
+	if proxyURL != nil {
+		transport.Proxy = http.ProxyURL(proxyURL)
+	}
+	if s.modelRootCAs != nil {
+		if transport.TLSClientConfig == nil {
+			transport.TLSClientConfig = &tls.Config{}
+		} else {
+			transport.TLSClientConfig = transport.TLSClientConfig.Clone()
+		}
+		transport.TLSClientConfig.RootCAs = s.modelRootCAs
+	}
+	dialCtx := (&net.Dialer{Timeout: 10 * time.Second, Control: guard.blockDial}).DialContext
+	if s.modelDialContext != nil {
+		dialCtx = s.modelDialContext
+	}
+	transport.DialContext = dialCtx
+	return transport
+}
+
+// isDefaultOllama reports whether cfg is an Ollama config on the built-in
+// default URL, which an empty base URL becomes. That URL is code-owned.
+func isDefaultOllama(cfg agent.Config) bool {
+	base := strings.TrimSpace(cfg.BaseURL)
+	return cfg.Format == agent.FormatOllama && (base == "" || base == agent.DefaultOllamaBaseURL)
+}
+
+// checkModelRoute applies the connection test's checks to the endpoint and
+// proxy of a model config that is about to be saved: both must pass the model
+// URL guard, except the built-in Ollama default.
+func (s *Server) checkModelRoute(ctx context.Context, cfg agent.Config) error {
+	guard := newModelURLGuard(s)
+	if p := strings.TrimSpace(cfg.Proxy); p != "" {
+		if _, err := guard.validateURL(ctx, p, "proxy"); err != nil {
+			return err
+		}
+	}
+	if isDefaultOllama(cfg) || strings.TrimSpace(cfg.BaseURL) == "" {
+		return nil
+	}
+	_, err := guard.validateURL(ctx, cfg.BaseURL, "endpoint")
+	return err
+}
+
+// guardModelConfig returns cfg with an HTTP client that goes through the model
+// URL guard like the connection test's: the proxy and each request URL are
+// validated before the request is sent, every connection is checked on the
+// address it dials (a name that later resolves to a refused address is still
+// refused), and a redirect is validated and must stay on the configured origin.
+// Every completion provider the server builds uses it, so a stored profile the
+// guard refuses gets no request, and no key, at run time.
+func (s *Server) guardModelConfig(cfg agent.Config) agent.Config {
+	guard := newModelURLGuard(s)
+	checkURL := true
+	if isDefaultOllama(cfg) {
+		guard.allowDefaultOllama()
+		checkURL = false
+	}
+	proxy := strings.TrimSpace(cfg.Proxy)
+	var proxyURL *url.URL
+	if u, err := url.Parse(proxy); proxy != "" && err == nil && (u.Scheme == "http" || u.Scheme == "https") {
+		proxyURL = u
+	}
+	cfg.HTTPTransport = &guardedModelTransport{guard: guard, base: s.modelTransport(guard, proxyURL), proxy: proxy, checkURL: checkURL}
+	cfg.RedirectPolicy = sameOriginModelRedirects{guard: guard}
+	return cfg
+}
+
+// guardedModelTransport validates the proxy and the request URL with the guard
+// before each request (a refused proxy, SOCKS5 included, refuses every request).
+type guardedModelTransport struct {
+	guard    *modelURLGuard
+	base     *http.Transport
+	proxy    string
+	checkURL bool
+}
+
+func (t *guardedModelTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	refuse := func(err error) (*http.Response, error) {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, err
+	}
+	if t.proxy != "" {
+		if _, err := t.guard.validateURL(req.Context(), t.proxy, "proxy"); err != nil {
+			return refuse(err)
+		}
+	}
+	if t.checkURL {
+		if _, err := t.guard.validateURL(req.Context(), req.URL.String(), "endpoint"); err != nil {
+			return refuse(err)
+		}
+	}
+	return t.base.RoundTrip(req)
+}
+
+// sameOriginModelRedirects keeps the model client's own rule, a hop that
+// leaves the configured origin is returned as the final response so the
+// credentials are not replayed there, and validates the others with the guard.
+type sameOriginModelRedirects struct{ guard *modelURLGuard }
+
+func (p sameOriginModelRedirects) CheckRedirect(req *http.Request, via []*http.Request) error {
+	if origin := via[0].URL; !strings.EqualFold(req.URL.Scheme, origin.Scheme) || !strings.EqualFold(req.URL.Host, origin.Host) {
+		return http.ErrUseLastResponse
+	}
+	return p.guard.CheckRedirect(req, via)
+}
+
 // pgListModels fetches available models from the provider's API endpoint.
-// Supports OpenAI-format (GET /models) and Anthropic-format (GET /v1/models); for
+// Supports OpenAI-format (GET /models), Anthropic-format (GET /v1/models) and
+// Ollama (keyless OpenAI-compatible GET /v1/models on the local server); for
 // Anthropic-compatible third parties (e.g. DeepSeek) whose model list lives only on
 // the OpenAI path, it falls back to the OpenAI endpoint at the stripped root.
 func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Provider  string `json:"provider"` // "openai" | "anthropic"
+		Provider  string `json:"provider"` // "openai" | "anthropic" | "ollama"
 		BaseURL   string `json:"base_url"`
 		APIKey    string `json:"api_key"`
 		Proxy     string `json:"proxy"`
 		ProfileID *int64 `json:"profile_id"` // fallback: use stored key from this profile
 	}
-	if err := decode(r, &req); err != nil {
+	if err := decode(w, r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	// Resolve API key: form input > profile stored key.
-	apiKey := strings.TrimSpace(req.APIKey)
-	if apiKey == "" && req.ProfileID != nil {
+	if strings.TrimSpace(req.Provider) == "bedrock-gateway" {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": "enter the Bedrock model ID manually; this gateway has no model-list endpoint"})
+		return
+	}
+	var storedProfile *db.LLMProfile
+	if req.ProfileID != nil {
 		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
-			apiKey = p.APIKey
+			storedProfile = p
 		}
 	}
-	if apiKey == "" {
-		writeJSON(w, 200, map[string]any{"ok": false, "error": errMgmtNoAPIKey})
+	if isMaskedSecret(req.Proxy) { // the form echoes the masked proxy: use the stored one
+		req.Proxy = ""
+		if storedProfile != nil {
+			req.Proxy = storedProfile.Proxy
+		}
+	}
+	// Resolve API key: form input > profile stored key. The stored key is only
+	// sent over the exact endpoint and proxy route it was saved for.
+	apiKey := strings.TrimSpace(req.APIKey)
+	withheld := false
+	if apiKey == "" && storedProfile != nil {
+		if sameLLMRoute(req.Provider, req.BaseURL, req.Proxy, storedProfile.Format, storedProfile.BaseURL, storedProfile.Proxy) {
+			apiKey = storedProfile.APIKey
+		} else {
+			withheld = storedProfile.APIKey != ""
+		}
+	}
+	provider := strings.TrimSpace(req.Provider)
+	// Ollama serves its model list keyless on the local server: no key gate.
+	if apiKey == "" && provider != "ollama" {
+		msg := "no API Key provided"
+		if withheld {
+			msg = "no API Key provided: the saved key is only sent over the endpoint and proxy it was saved for; enter the key to list models from a different base URL, provider, or proxy"
+		}
+		writeJSON(w, 200, map[string]any{"ok": false, "error": msg})
 		return
 	}
 
-	baseURL := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
-	provider := strings.TrimSpace(req.Provider)
+	rawBaseURL := strings.TrimSpace(req.BaseURL)
+	baseURL := strings.TrimRight(rawBaseURL, "/")
+	defaultOllama := provider == "ollama" && rawBaseURL == ""
 
 	// Candidate endpoints to try in order. Some Anthropic-compatible providers
 	// (e.g. DeepSeek) implement /v1/messages under an /anthropic path but expose
@@ -2103,6 +2955,22 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		}
 		b := strings.TrimRight(strings.TrimSuffix(strings.TrimSuffix(baseURL, "/chat/completions"), "/responses"), "/")
 		candidates = append(candidates, candidate{b + "/models", bearerHdr()})
+	case "ollama":
+		// OpenAI-compatible list at {base}/v1/models. Tolerate base URLs with or
+		// without the /v1 suffix (and a full endpoint URL). No auth needed; when a
+		// key was provided anyway, send it as Bearer (Ollama ignores it).
+		if baseURL == "" {
+			baseURL = agent.DefaultOllamaBaseURL
+		}
+		b := strings.TrimSuffix(baseURL, "/chat/completions")
+		if !strings.HasSuffix(b, "/v1") {
+			b += "/v1"
+		}
+		hdr := http.Header{}
+		if apiKey != "" {
+			hdr.Set("Authorization", "Bearer "+apiKey)
+		}
+		candidates = append(candidates, candidate{b + "/models", hdr})
 	default: // anthropic
 		if baseURL == "" {
 			baseURL = "https://api.anthropic.com"
@@ -2119,34 +2987,74 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Build HTTP client with optional proxy.
-	transport := &http.Transport{}
+	// Validate proxy and every candidate URL before sending any request.
+	// Pre-request validation is required in addition to the dial-time guard
+	// because a caller-supplied HTTP proxy fetches the target URL itself.
+	guard := newModelURLGuard(s)
+	var proxyURL *url.URL
 	if p := strings.TrimSpace(req.Proxy); p != "" {
-		if pu, err := url.Parse(p); err == nil {
-			transport.Proxy = http.ProxyURL(pu)
+		var err error
+		proxyURL, err = guard.validateURL(r.Context(), p, "proxy")
+		if err != nil {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+			return
 		}
 	}
-	client := &http.Client{Transport: transport, Timeout: 30 * time.Second}
+	if defaultOllama {
+		// The built-in Ollama default is code-owned, not caller input: allow
+		// dialing its exact host:port without relaxing caller-supplied URLs.
+		guard.allowDefaultOllama()
+	} else {
+		for _, c := range candidates {
+			if _, err := guard.validateURL(r.Context(), c.url, "endpoint"); err != nil {
+				writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
+		}
+	}
+
+	// Build HTTP client with strict dial guard, redirect validation, and optional proxy.
+	transport := s.modelTransport(guard, proxyURL)
+	defer transport.CloseIdleConnections()
+
+	client := &http.Client{
+		Transport:     transport,
+		Timeout:       30 * time.Second,
+		CheckRedirect: guard.CheckRedirect,
+	}
 
 	// Try each candidate; return the first that yields a non-empty model list.
 	var lastErr string
 	emptyOK := false
-	for _, c := range candidates {
+	for i, c := range candidates {
+		if i > 0 && !defaultOllama {
+			if _, err := guard.validateURL(r.Context(), c.url, "endpoint"); err != nil {
+				writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
+		}
 		httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, c.url, nil)
 		if err != nil {
-			lastErr = errMgmtBuildReqFail + err.Error()
+			lastErr = "failed to build request: " + err.Error()
 			continue
 		}
 		httpReq.Header = c.hdr
 		resp, err := client.Do(httpReq)
 		if err != nil {
-			lastErr = errMgmtReqFail + err.Error()
+			var refusal *modelURLRefusalError
+			if errors.As(err, &refusal) {
+				writeJSON(w, 200, map[string]any{"ok": false, "error": refusal.Error()})
+				return
+			}
+			lastErr = "request failed: " + err.Error()
 			continue
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			lastErr = fmt.Sprintf(errMgmtAPIReturned, resp.StatusCode, string(body[:min(len(body), 512)]))
+			// The status only: echoing the body would let the caller read what
+			// any host this endpoint can reach answers.
+			lastErr = fmt.Sprintf("API returned %d %s (the response body is not shown)", resp.StatusCode, http.StatusText(resp.StatusCode))
 			continue
 		}
 		// Both OpenAI and Anthropic return {"data": [{"id": "..."},...]}.
@@ -2156,7 +3064,7 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 			} `json:"data"`
 		}
 		if err := json.Unmarshal(body, &parsed); err != nil {
-			lastErr = errMgmtParseRespFail + err.Error()
+			lastErr = "failed to parse response: " + err.Error()
 			continue
 		}
 		models := make([]string, 0, len(parsed.Data))
@@ -2176,20 +3084,20 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if lastErr == "" {
-		lastErr = errMgmtNoModelList
+		lastErr = "no model list received"
 	}
 	writeJSON(w, 200, map[string]any{"ok": false, "error": lastErr})
 }
 
-// --- prompt template helpers (Go text/template + catalog 白名单) ---
+// --- prompt template helpers (Go text/template + catalog whitelist) ---
 
 // globalPromptVars are runtime variables available to EVERY agent (built-in and
 // custom) regardless of its per-agent catalog. Each agent's render path fills them
 // (see agent.nowStr, rendered fresh each turn), so a prompt may always reference
 // {{.Now}} — e.g. subtract it from a fixed start stamp to reason about elapsed time.
 var globalPromptVars = []db.PromptVar{
-	{Name: "Now", Description: "서버 현재 시각(실행할 때마다 실시간으로 갱신되며, 고정된 시작 시각에서 빼면 경과 시간을 계산할 수 있습니다)", Example: "2026-08-11 14:30:00 CST", Source: "runtime"},
-	{Name: "DataDir", Description: "서버 데이터 루트 디렉터리(모든 작업/대화 산출물의 루트이며, 각 에이전트는 그 아래 하위 디렉터리에 실제로 기록합니다. 예: <DataDir>/<taskID>)", Example: "/app/data", Source: "runtime"},
+	{Name: "Now", Description: "current server time (refreshed live on every run; subtract a fixed start time from it to measure elapsed time)", Example: "2026-08-11 14:30:00 CST", Source: "runtime"},
+	{Name: "DataDir", Description: "server data root directory (the root of all task/session artifacts; each agent actually writes to a subdirectory beneath it, e.g. <DataDir>/<taskID>)", Example: "/app/data", Source: "runtime"},
 }
 
 // withGlobalVars appends the universal runtime vars onto an agent's own catalog,
@@ -2217,7 +3125,7 @@ func withGlobalVars(vars []db.PromptVar) []db.PromptVar {
 func validateTemplate(tmpl string, catalog []db.PromptVar) string {
 	t, err := template.New("p").Option("missingkey=error").Parse(tmpl)
 	if err != nil {
-		return errMgmtTmplSyntax + err.Error()
+		return "template syntax error: " + err.Error()
 	}
 	allowed := map[string]bool{}
 	for _, v := range catalog {
@@ -2225,7 +3133,7 @@ func validateTemplate(tmpl string, catalog []db.PromptVar) string {
 	}
 	for _, name := range templateFields(t) {
 		if !allowed[name] {
-			return errMgmtTmplVarPre + name + errMgmtTmplVarPost
+			return "variable {{." + name + "}} is not in this agent's allowlist"
 		}
 	}
 	return ""

@@ -3,14 +3,21 @@
 import * as React from "react";
 
 import { AtSignIcon, ChevronRightIcon, Loader2Icon, XIcon } from "lucide-react";
-import { useTranslations } from "next-intl";
 
 import { Badge } from "@/components/ui/badge";
 import { InputGroupTextarea } from "@/components/ui/input-group";
 import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover";
 import { Textarea } from "@/components/ui/textarea";
+import { t } from "@/i18n";
 import { api } from "@/lib/api";
-import { activeMention, type ChatMention, mentionSearch, mentionToken, selectedMentions } from "@/lib/chat-mentions";
+import {
+  activeMention,
+  type ChatMention,
+  mentionKinds,
+  mentionSearch,
+  mentionToken,
+  selectedMentions,
+} from "@/lib/chat-mentions";
 import { cn } from "@/lib/utils";
 
 type Props = Omit<React.ComponentProps<"textarea">, "value" | "onChange" | "ref"> & {
@@ -20,7 +27,6 @@ type Props = Omit<React.ComponentProps<"textarea">, "value" | "onChange" | "ref"
 };
 
 export function MentionTextarea({ value, onValueChange, onKeyDown, className, inputGroup, disabled, ...props }: Props) {
-  const t = useTranslations("mentionTextarea");
   const textarea = React.useRef<HTMLTextAreaElement>(null);
   const composing = React.useRef(false);
   const pendingKeyboardIndex = React.useRef<number | null>(null);
@@ -193,7 +199,7 @@ export function MentionTextarea({ value, onValueChange, onKeyDown, className, in
               value={value}
               disabled={disabled}
               className={className}
-              aria-label={props["aria-label"] ?? t("inputAria")}
+              aria-label={props["aria-label"] ?? t("Message, type @ to reference records")}
               aria-autocomplete="list"
               aria-controls={open ? listId : undefined}
               aria-expanded={open}
@@ -225,22 +231,22 @@ export function MentionTextarea({ value, onValueChange, onKeyDown, className, in
           onInteractOutside={(event) => {
             if (event.target === textarea.current) event.preventDefault();
           }}
-          aria-label={t("listboxAria")}
+          aria-label={t("Choose a reference record")}
         >
           <div className="flex items-center justify-between px-2 py-1 text-muted-foreground text-xs">
             <span>
               {categories.length
-                ? t("pickKind")
-                : t("searchKind", {
-                    kind: search.kind ? t(`kind.${search.kind}`) : t("allRecords"),
+                ? t("Choose a reference type")
+                : t("Search {kind}", {
+                    kind: mentionKinds.find((kind) => kind.kind === search.kind)?.label ?? t("all records"),
                   })}
             </span>
-            <span>{t("hintKeys")}</span>
+            <span>{t("↑↓ Select · Enter Confirm · Esc Close")}</span>
           </div>
           <div
             id={listId}
             role="listbox"
-            aria-label={t("candidatesAria")}
+            aria-label={t("Reference candidates")}
             className="max-h-60 overflow-y-auto"
             onScroll={(event) => {
               const list = event.currentTarget;
@@ -262,24 +268,24 @@ export function MentionTextarea({ value, onValueChange, onKeyDown, className, in
                 onClick={() => choose(index)}
               >
                 <AtSignIcon className="size-4 text-muted-foreground" />
-                <span>{t(`kind.${kind.kind}`)}</span>
+                <span>{kind.label}</span>
                 <ChevronRightIcon className="ml-auto size-4 text-muted-foreground" />
               </button>
             ))}
             {!categories.length && loading && (
               <div role="status" className="flex items-center gap-2 p-3 text-muted-foreground text-sm">
                 <Loader2Icon className="size-4 animate-spin" />
-                {t("searching")}
+                {t("Searching…")}
               </div>
             )}
             {!categories.length && !loading && error && (
               <div role="alert" className="p-3 text-destructive text-sm">
-                {t("searchError", { error })}
+                {t("Search failed: {error}. Please retype and try again.", { error })}
               </div>
             )}
             {!categories.length && !loading && !error && !items.length && (
               <div role="status" className="p-3 text-muted-foreground text-sm">
-                {t("noMatch")}
+                {t("No matching records; try a different name, address, or ID")}
               </div>
             )}
             {items.map((item, index) => (
@@ -297,7 +303,7 @@ export function MentionTextarea({ value, onValueChange, onKeyDown, className, in
                 onClick={() => choose(index)}
               >
                 <span className="flex w-full items-center gap-2">
-                  <Badge variant="outline">{t(`kind.${item.kind}`)}</Badge>
+                  <Badge variant="outline">{mentionKinds.find((kind) => kind.kind === item.kind)?.label}</Badge>
                   <span className="truncate text-sm">{item.label}</span>
                   <span className="ml-auto shrink-0 text-muted-foreground text-xs">#{item.id}</span>
                 </span>
@@ -307,10 +313,12 @@ export function MentionTextarea({ value, onValueChange, onKeyDown, className, in
           </div>
           {!categories.length && (
             <p className="px-2 py-1 text-muted-foreground text-xs">
-              {loadingMore && <span role="status">{t("loadingMore")}</span>}
+              {loadingMore && <span role="status">{t("Loading more…")}</span>}
               {!loadingMore && nextCursor && (
                 <button type="button" onMouseDown={(event) => event.preventDefault()} onClick={loadMore}>
-                  {pageError ? t("pageError") : t("showingMore", { count: items.length })}
+                  {pageError
+                    ? t("Failed to load, click to retry")
+                    : t("Showing {count}, scroll down for more", { count: items.length })}
                 </button>
               )}
               {!loadingMore &&
@@ -318,36 +326,36 @@ export function MentionTextarea({ value, onValueChange, onKeyDown, className, in
                 !loading &&
                 !error &&
                 items.length > 0 &&
-                t("showingAll", { count: items.length })}
-              {!loadingMore && !nextCursor && (loading || !!error || items.length === 0) && t("searchHint")}
+                t("All {count} shown", { count: items.length })}
+              {!loadingMore &&
+                !nextCursor &&
+                (loading || !!error || items.length === 0) &&
+                t("Type a name, address, or ID to search records")}
             </p>
           )}
         </PopoverContent>
       </Popover>
       {selected.length > 0 && (
         <div className="flex flex-wrap items-center gap-1 px-1 pt-1">
-          {selected.map((item) => {
-            const label = `${t(`kind.${item.kind}`)} #${item.id}${item.text ? ` · ${item.text}` : ""}`;
-            return (
-              <Badge key={item.start} variant="secondary" className="max-w-full gap-1">
-                <span className="max-w-64 truncate" title={label}>
-                  {label}
-                </span>
-                <button
-                  type="button"
-                  disabled={disabled}
-                  aria-label={t("removeAria", { label })}
-                  onClick={() => {
-                    onValueChange(value.slice(0, item.start) + value.slice(item.start + item.token.length));
-                    setCursor(null);
-                  }}
-                >
-                  <XIcon className="size-3" />
-                </button>
-              </Badge>
-            );
-          })}
-          <span className="text-muted-foreground text-xs">{t("selectedHint")}</span>
+          {selected.map((item) => (
+            <Badge key={item.start} variant="secondary" className="max-w-full gap-1">
+              <span className="max-w-64 truncate" title={item.label}>
+                {item.label}
+              </span>
+              <button
+                type="button"
+                disabled={disabled}
+                aria-label={t("Remove reference {label}", { label: item.label })}
+                onClick={() => {
+                  onValueChange(value.slice(0, item.start) + value.slice(item.start + item.token.length));
+                  setCursor(null);
+                }}
+              >
+                <XIcon className="size-3" />
+              </button>
+            </Badge>
+          ))}
+          <span className="text-muted-foreground text-xs">{t("Latest details read on send · Up to 10 records")}</span>
         </div>
       )}
     </div>

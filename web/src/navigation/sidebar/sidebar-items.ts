@@ -8,6 +8,7 @@ import {
   ClipboardList,
   FolderOpen,
   FolderSync,
+  Globe,
   LayoutDashboard,
   type LucideIcon,
   MessageSquare,
@@ -15,6 +16,7 @@ import {
   Plug,
   Radio,
   ScrollText,
+  Send,
   Settings2,
   ShieldAlert,
   Sparkles,
@@ -22,6 +24,8 @@ import {
   Terminal,
   Wrench,
 } from "lucide-react";
+
+import { t } from "@/i18n";
 
 export type NavBadge = "new" | "soon";
 
@@ -64,35 +68,61 @@ export interface NavGroup {
 export const sidebarItems: NavGroup[] = [
   {
     id: 1,
-    label: "功能",
+    label: t("Overview"),
     items: [
-      { id: "dashboard", title: "仪表盘", url: "/dashboard", icon: LayoutDashboard },
-      { id: "chat", title: "对话", url: "/chat", icon: MessageSquare },
-      { id: "tasks", title: "任务", url: "/function/tasks", icon: Target },
-      { id: "findings", title: "发现", url: "/function/findings", icon: Bug },
-      { id: "traffic", title: "流量", url: "/function/traffic", icon: Activity },
-      { id: "commands", title: "工具执行", url: "/function/commands", icon: Terminal },
-      { id: "llm-records", title: "LLM 录制", url: "/function/llm-records", icon: Radio },
-      { id: "assets", title: "资产", url: "/function/assets", icon: Network },
-      { id: "sync", title: "资产同步", url: "/function/sync", icon: FolderSync },
-      { id: "workspace", title: "工作空间", url: "/function/workspace", icon: FolderOpen },
+      { id: "dashboard", title: t("Dashboard"), url: "/dashboard", icon: LayoutDashboard },
+      { id: "chat", title: t("Chat"), url: "/chat", icon: MessageSquare },
     ],
   },
   {
     id: 2,
-    label: "系统",
+    label: t("Engagements"),
     items: [
-      { id: "llm", title: "LLM", url: "/system/llm", icon: Brain },
-      { id: "agents", title: "Agent", url: "/system/agents", icon: Bot },
-      { id: "mcp", title: "MCP", url: "/system/mcp", icon: Plug },
-      { id: "skills", title: "Skill", url: "/system/skills", icon: Sparkles },
-      { id: "tools", title: "工具", url: "/system/tools", icon: Wrench },
-      { id: "notify", title: "通知推送", url: "/system/notify", icon: BellRing },
-      { id: "intercept", title: "拦截规则", url: "/system/intercept", icon: ShieldAlert },
-      { id: "asset-intercept", title: "资产拦截", url: "/system/intercept/assets", icon: Ban },
-      { id: "approvals", title: "审批记录", url: "/system/intercept/approvals", icon: ClipboardList },
-      { id: "logs", title: "日志", url: "/system/logs", icon: ScrollText },
-      { id: "settings", title: "系统配置", url: "/system/settings", icon: Settings2 },
+      { id: "tasks", title: t("Tasks"), url: "/function/tasks", icon: Target },
+      { id: "findings", title: t("Findings"), url: "/function/findings", icon: Bug },
+      { id: "assets", title: t("Assets"), url: "/function/assets", icon: Network },
+      { id: "sync", title: t("Asset Sync"), url: "/function/sync", icon: FolderSync },
+      { id: "workspace", title: t("Workspace"), url: "/function/workspace", icon: FolderOpen },
+    ],
+  },
+  {
+    id: 3,
+    label: t("Evidence"),
+    items: [
+      { id: "traffic", title: t("Traffic"), url: "/function/traffic", icon: Activity },
+      { id: "browser", title: t("Browser"), url: "/function/browser", icon: Globe },
+      { id: "commands", title: t("Tool Execution"), url: "/function/commands", icon: Terminal },
+      { id: "llm-records", title: t("LLM Recording"), url: "/function/llm-records", icon: Radio },
+    ],
+  },
+  {
+    id: 4,
+    label: t("AI & Tools"),
+    items: [
+      { id: "llm", title: t("LLM"), url: "/system/llm", icon: Brain },
+      { id: "agents", title: t("Agent"), url: "/system/agents", icon: Bot },
+      { id: "skills", title: t("Skill"), url: "/system/skills", icon: Sparkles },
+      { id: "tools", title: t("Tools"), url: "/system/tools", icon: Wrench },
+      { id: "mcp", title: t("MCP"), url: "/system/mcp", icon: Plug },
+    ],
+  },
+  {
+    id: 5,
+    label: t("Guardrails"),
+    items: [
+      { id: "intercept", title: t("Interception Rules"), url: "/system/intercept", icon: ShieldAlert },
+      { id: "asset-intercept", title: t("Asset Interception"), url: "/system/intercept/assets", icon: Ban },
+      { id: "approvals", title: t("Approval Records"), url: "/system/intercept/approvals", icon: ClipboardList },
+    ],
+  },
+  {
+    id: 6,
+    label: t("Administration"),
+    items: [
+      { id: "notify", title: t("Notifications"), url: "/system/notify", icon: BellRing },
+      { id: "chat-bridge", title: t("Chat bot"), url: "/system/chat-bridge", icon: Send },
+      { id: "logs", title: t("Logs"), url: "/system/logs", icon: ScrollText },
+      { id: "settings", title: t("System Settings"), url: "/system/settings", icon: Settings2 },
     ],
   },
 ];

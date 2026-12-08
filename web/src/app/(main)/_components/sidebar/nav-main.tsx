@@ -5,10 +5,8 @@ import * as React from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 
-import { ChevronRight, MailIcon, PlusCircleIcon } from "lucide-react";
-import { useTranslations } from "next-intl";
+import { ChevronDown, ChevronRight } from "lucide-react";
 
-import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import {
   DropdownMenu,
@@ -30,7 +28,10 @@ import {
   SidebarMenuSubItem,
   useSidebar,
 } from "@/components/ui/sidebar";
+import { t } from "@/i18n";
 import { api } from "@/lib/api";
+import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
+import { setVisibleInterval } from "@/lib/polling";
 import { cn } from "@/lib/utils";
 import type {
   NavBadge,
@@ -58,7 +59,6 @@ interface NavLinkItemProps {
 
 interface NavLinkIconProps {
   readonly item: NavMainLinkItem;
-  readonly title: string;
   readonly showFallback: boolean;
 }
 
@@ -87,14 +87,40 @@ function hasSubItems(item: NavMainItem): item is NavMainParentItem {
   return Boolean(item.subItems?.length);
 }
 
-// 그룹 번호 → nav.group.* 메시지 키. 사이드바 라벨은 데이터(sidebar-items.ts)가 아니라
-// 렌더 시점에 useTranslations 로 번역한다. 매핑이 없는 그룹은 원문 label 로 떨어진다.
-const GROUP_MESSAGE_KEY: Record<number, string> = { 1: "function", 2: "system" };
+// Sidebar categories the user folded, by group id, kept across reloads.
+const CLOSED_GROUPS_KEY = "artex-sidebar-closed-groups";
+
+function useClosedGroups() {
+  const [closed, setClosed] = React.useState<ReadonlySet<number>>(() => new Set());
+  // Read after mount: the static export renders every group open, and reading
+  // storage during render would make hydration disagree with that markup.
+  React.useEffect(() => {
+    try {
+      const ids = JSON.parse(getLocalStorageValue(CLOSED_GROUPS_KEY) ?? "[]");
+      if (Array.isArray(ids)) setClosed(new Set(ids.filter((id): id is number => typeof id === "number")));
+    } catch {
+      // A malformed value just leaves every group open.
+    }
+  }, []);
+  const toggle = React.useCallback((id: number, open: boolean) => {
+    setClosed((prev) => {
+      const next = new Set(prev);
+      if (open) next.delete(id);
+      else next.add(id);
+      setLocalStorageValue(CLOSED_GROUPS_KEY, JSON.stringify([...next]));
+      return next;
+    });
+  }, []);
+  return { closed, toggle };
+}
 
 export function NavMain({ items }: NavMainProps) {
-  const t = useTranslations("nav");
+  const { state, isMobile } = useSidebar();
+  // Collapsed to icons, the labels are hidden, so every group shows its icons.
+  const iconsOnly = state === "collapsed" && !isMobile;
+  const { closed, toggle } = useClosedGroups();
   const rawPath = usePathname();
-  // 路由段含中文，pathname 可能是百分号编码，解码后再与导航 url 比较，保证高亮命中。
+  // Route segments contain Chinese, so the pathname may be percent-encoded; decode it before comparing against nav urls so highlighting hits.
   const path = (() => {
     try {
       return decodeURIComponent(rawPath);
@@ -121,13 +147,8 @@ export function NavMain({ items }: NavMainProps) {
 
   return (
     <>
-      {items.map((group) => (
-        <SidebarGroup key={group.id}>
-          {group.label && (
-            <SidebarGroupLabel className="group-data-[collapsible=icon]:pointer-events-none">
-              {GROUP_MESSAGE_KEY[group.id] ? t(`group.${GROUP_MESSAGE_KEY[group.id]}`) : group.label}
-            </SidebarGroupLabel>
-          )}
+      {items.map((group) => {
+        const menu = (
           <SidebarGroupContent>
             <SidebarMenu>
               {group.items.map((item) => (
@@ -141,8 +162,32 @@ export function NavMain({ items }: NavMainProps) {
               ))}
             </SidebarMenu>
           </SidebarGroupContent>
-        </SidebarGroup>
-      ))}
+        );
+        if (!group.label) {
+          return <SidebarGroup key={group.id}>{menu}</SidebarGroup>;
+        }
+        return (
+          <Collapsible
+            key={group.id}
+            open={iconsOnly || !closed.has(group.id)}
+            onOpenChange={(open) => toggle(group.id, open)}
+            className="group/category"
+          >
+            <SidebarGroup>
+              <SidebarGroupLabel
+                asChild
+                className="cursor-pointer hover:text-sidebar-foreground group-data-[collapsible=icon]:pointer-events-none"
+              >
+                <CollapsibleTrigger>
+                  {group.label}
+                  <ChevronDown className="ml-auto transition-transform duration-200 group-data-[state=closed]/category:-rotate-90" />
+                </CollapsibleTrigger>
+              </SidebarGroupLabel>
+              <CollapsibleContent>{menu}</CollapsibleContent>
+            </SidebarGroup>
+          </Collapsible>
+        );
+      })}
     </>
   );
 }
@@ -184,10 +229,10 @@ function InterceptPendingBadge() {
       }
     }
     void poll();
-    const t = setInterval(poll, 5000);
+    const stopPolling = setVisibleInterval(poll, 5000);
     return () => {
       live = false;
-      clearInterval(t);
+      stopPolling();
     };
   }, []);
   if (count === 0) return null;
@@ -199,19 +244,17 @@ function InterceptPendingBadge() {
 }
 
 function NavLinkItem({ item, isActive, showIconFallback }: NavLinkItemProps) {
-  const t = useTranslations("nav");
-  const title = t(`item.${item.id}`);
   return (
     <SidebarMenuItem>
-      <SidebarMenuButton asChild aria-disabled={item.disabled} tooltip={title} isActive={isActive}>
+      <SidebarMenuButton asChild aria-disabled={item.disabled} tooltip={item.title} isActive={isActive}>
         <Link
           prefetch={false}
           href={item.url}
           target={item.newTab ? "_blank" : undefined}
           rel={item.newTab ? "noreferrer" : undefined}
         >
-          <NavLinkIcon item={item} title={title} showFallback={showIconFallback} />
-          <span>{title}</span>
+          <NavLinkIcon item={item} showFallback={showIconFallback} />
+          <span>{item.title}</span>
         </Link>
       </SidebarMenuButton>
       {item.id === "approvals" ? <InterceptPendingBadge /> : <NavItemBadge badge={item.badge} />}
@@ -219,7 +262,7 @@ function NavLinkItem({ item, isActive, showIconFallback }: NavLinkItemProps) {
   );
 }
 
-function NavLinkIcon({ item, title, showFallback }: NavLinkIconProps) {
+function NavLinkIcon({ item, showFallback }: NavLinkIconProps) {
   const Icon = item.icon;
 
   if (Icon) {
@@ -227,25 +270,22 @@ function NavLinkIcon({ item, title, showFallback }: NavLinkIconProps) {
   }
 
   if (showFallback) {
-    return <CollapsedIconFallback title={title} />;
+    return <CollapsedIconFallback title={item.title} />;
   }
 
   return null;
 }
 
 function NavDropdownItem({ item, isActive, isSubItemActive }: NavDropdownItemProps) {
-  const t = useTranslations("nav");
   const Icon = item.icon;
-  const title = t(`item.${item.id}`);
-  const subTitle = (id: string, fallback: string) => (t.has(`item.${id}`) ? t(`item.${id}`) : fallback);
 
   return (
     <SidebarMenuItem>
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
-          <SidebarMenuButton tooltip={title} isActive={isActive} disabled={item.disabled}>
-            {Icon ? <Icon /> : <CollapsedIconFallback title={title} />}
-            <span>{title}</span>
+          <SidebarMenuButton tooltip={item.title} isActive={isActive} disabled={item.disabled}>
+            {Icon ? <Icon /> : <CollapsedIconFallback title={item.title} />}
+            <span>{item.title}</span>
           </SidebarMenuButton>
         </DropdownMenuTrigger>
 
@@ -265,7 +305,7 @@ function NavDropdownItem({ item, isActive, isSubItemActive }: NavDropdownItemPro
                     className="flex items-center gap-2"
                   >
                     {SubIcon && <SubIcon />}
-                    <span>{subTitle(subItem.id, subItem.title)}</span>
+                    <span>{subItem.title}</span>
                   </Link>
                 </DropdownMenuItem>
               );
@@ -278,18 +318,15 @@ function NavDropdownItem({ item, isActive, isSubItemActive }: NavDropdownItemPro
 }
 
 function NavCollapsibleItem({ item, isActive, defaultOpen, isSubItemActive }: NavCollapsibleItemProps) {
-  const t = useTranslations("nav");
   const Icon = item.icon;
-  const title = t(`item.${item.id}`);
-  const subTitle = (id: string, fallback: string) => (t.has(`item.${id}`) ? t(`item.${id}`) : fallback);
 
   return (
     <Collapsible asChild defaultOpen={defaultOpen} className="group/collapsible">
       <SidebarMenuItem>
         <CollapsibleTrigger asChild>
-          <SidebarMenuButton tooltip={title} isActive={isActive} disabled={item.disabled}>
+          <SidebarMenuButton tooltip={item.title} isActive={isActive} disabled={item.disabled}>
             {Icon && <Icon />}
-            <span>{title}</span>
+            <span>{item.title}</span>
             <ChevronRight className="ml-auto transition-transform duration-200 group-data-[state=open]/collapsible:rotate-90" />
           </SidebarMenuButton>
         </CollapsibleTrigger>
@@ -314,7 +351,7 @@ function NavCollapsibleItem({ item, isActive, defaultOpen, isSubItemActive }: Na
                       rel={subItem.newTab ? "noreferrer" : undefined}
                     >
                       {SubIcon && <SubIcon />}
-                      <span>{subTitle(subItem.id, subItem.title)}</span>
+                      <span>{subItem.title}</span>
                     </Link>
                   </SidebarMenuSubButton>
                 </SidebarMenuSubItem>
@@ -341,7 +378,7 @@ function NavItemBadge({ badge }: { badge?: NavBadge }) {
         badge === "soon" && "border-muted-foreground text-muted-foreground",
       )}
     >
-      {badge}
+      {t(badge)}
     </SidebarMenuBadge>
   );
 }

@@ -10,7 +10,8 @@ import (
 
 func TestAssetUpsertWaitsForCompanyScopeMutation(t *testing.T) {
 	d, assets, companies := testSetup(t)
-	defer d.Close()
+	// Registered FIRST so it runs LAST, after the row cleanup below.
+	t.Cleanup(func() { d.Close() })
 
 	stamp := time.Now().UnixNano()
 	domain := fmt.Sprintf("scope-lock-%d.example", stamp)
@@ -23,12 +24,12 @@ func TestAssetUpsertWaitsForCompanyScopeMutation(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_, _ = d.Exec(`DELETE FROM assets WHERE domain = $1`, domain)
-		_, _ = d.Exec(`DELETE FROM companies WHERE id IN ($1,$2)`, oldCompany, newCompany)
+		cleanupExec(t, d, `DELETE FROM assets WHERE domain = $1`, domain)
+		cleanupExec(t, d, `DELETE FROM companies WHERE id IN ($1,$2)`, oldCompany, newCompany)
 	})
 	if added, _, invalid, validationErrors, err := companies.AddScopeInputsChecked(oldCompany, []ScopeInput{
 		{Kind: "domain", Value: domain},
-	}, "test"); err != nil || added != 1 || invalid != 0 || len(validationErrors) != 0 {
+	}, "test", true); err != nil || added != 1 || invalid != 0 || len(validationErrors) != 0 {
 		t.Fatalf("seed old scope: added=%d invalid=%d validation=%v err=%v", added, invalid, validationErrors, err)
 	}
 
@@ -45,7 +46,7 @@ func TestAssetUpsertWaitsForCompanyScopeMutation(t *testing.T) {
 	}
 	if _, err := insertScopeRuleTx(mutation, newCompany, ParsedScope{
 		Kind: "domain", Domain: domain, Raw: domain,
-	}, "test"); err != nil {
+	}, "test", true); err != nil {
 		t.Fatal(err)
 	}
 
@@ -90,7 +91,8 @@ func TestAssetUpsertWaitsForCompanyScopeMutation(t *testing.T) {
 
 func TestResolveAndRecomputeUseStableCompanyIDTieBreak(t *testing.T) {
 	d, assets, companies := testSetup(t)
-	defer d.Close()
+	// Registered FIRST so it runs LAST, after the row cleanup below.
+	t.Cleanup(func() { d.Close() })
 
 	stamp := time.Now().UnixNano()
 	first, _, err := companies.UpsertCompany(fmt.Sprintf("Tie Break First %d", stamp), "")
@@ -109,8 +111,8 @@ func TestResolveAndRecomputeUseStableCompanyIDTieBreak(t *testing.T) {
 	icp := fmt.Sprintf("ICP-TIE-%d", stamp)
 	appName := fmt.Sprintf("Tie Break App %d", stamp)
 	t.Cleanup(func() {
-		_, _ = d.Exec(`DELETE FROM assets WHERE domain=$1 OR ip=$2 OR app_name=$3`, domain, ip, appName)
-		_, _ = d.Exec(`DELETE FROM companies WHERE id IN ($1,$2)`, first, second)
+		cleanupExec(t, d, `DELETE FROM assets WHERE domain=$1 OR ip=$2 OR app_name=$3`, domain, ip, appName)
+		cleanupExec(t, d, `DELETE FROM companies WHERE id IN ($1,$2)`, first, second)
 	})
 
 	rules := []ScopeInput{
@@ -119,7 +121,7 @@ func TestResolveAndRecomputeUseStableCompanyIDTieBreak(t *testing.T) {
 		{Kind: "icp", Value: icp},
 	}
 	for _, companyID := range []int64{second, first} {
-		if added, _, invalid, validationErrors, err := companies.AddScopeInputsChecked(companyID, rules, "test"); err != nil || added != len(rules) || invalid != 0 || len(validationErrors) != 0 {
+		if added, _, invalid, validationErrors, err := companies.AddScopeInputsChecked(companyID, rules, "test", true); err != nil || added != len(rules) || invalid != 0 || len(validationErrors) != 0 {
 			t.Fatalf("add company %d rules: added=%d invalid=%d validation=%v err=%v", companyID, added, invalid, validationErrors, err)
 		}
 	}
@@ -172,15 +174,15 @@ func TestResolveAndRecomputeUseStableCompanyIDTieBreak(t *testing.T) {
 }
 
 func TestCompanyScopeLimitsAndCheckedErrors(t *testing.T) {
-	boundary := strings.Repeat("界", MaxCompanyScopeRawRunes)
+	boundary := strings.Repeat("é", MaxCompanyScopeRawRunes)
 	if err := ValidateCompanyScopeInputBounds([]ScopeInput{{Kind: "keyword", Value: boundary}}); err != nil {
 		t.Fatalf("exact raw rune boundary rejected: %v", err)
 	}
 	var validationErr *CompanyScopeValidationError
-	if err := ValidateCompanyScopeInputBounds([]ScopeInput{{Kind: "keyword", Value: boundary + "界"}}); !errors.As(err, &validationErr) {
+	if err := ValidateCompanyScopeInputBounds([]ScopeInput{{Kind: "keyword", Value: boundary + "é"}}); !errors.As(err, &validationErr) {
 		t.Fatalf("oversized raw value error=%v want CompanyScopeValidationError", err)
 	}
-	// 条数不再设上限,只校验单条长度。
+	// The rule count is no longer capped; only the length of each rule is validated.
 	if err := ValidateCompanyScopeInputBounds(make([]ScopeInput, 1000)); err != nil {
 		t.Fatalf("rule count should be unbounded, got %v", err)
 	}
@@ -193,18 +195,19 @@ func TestCompanyScopeLimitsAndCheckedErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cleanupCompany(d, companyID)
-	// 曾经封顶 256 条,逐个 IP / 域名录范围的企业很容易撞上;现在不限条数。
+	// There used to be a 256-rule cap, which companies entering scopes one IP /
+	// domain at a time hit easily; the count is now unbounded.
 	const bulk = 300
 	rules := make([]ScopeInput, bulk)
 	for i := range rules {
 		rules[i] = ScopeInput{Kind: "keyword", Value: fmt.Sprintf("limit-%d-%d", stamp, i)}
 	}
-	if added, _, _, _, err := companies.AddScopeInputsChecked(companyID, rules, "test"); err != nil || added != bulk {
+	if added, _, _, _, err := companies.AddScopeInputsChecked(companyID, rules, "test", true); err != nil || added != bulk {
 		t.Fatalf("bulk scope insert: added=%d want=%d err=%v", added, bulk, err)
 	}
 	if added, _, _, _, err := companies.AddScopeInputsChecked(companyID, []ScopeInput{
 		{Kind: "keyword", Value: fmt.Sprintf("limit-%d-extra", stamp)},
-	}, "test"); added != 1 || err != nil {
+	}, "test", true); added != 1 || err != nil {
 		t.Fatalf("append past the old cap: added=%d err=%v", added, err)
 	}
 	var count int
@@ -216,10 +219,10 @@ func TestCompanyScopeLimitsAndCheckedErrors(t *testing.T) {
 	}
 
 	missingID := companyID + 1_000_000_000
-	if _, _, _, _, err := companies.AddScopeInputsChecked(missingID, nil, "test"); !errors.Is(err, ErrCompanyNotFound) {
+	if _, _, _, _, err := companies.AddScopeInputsChecked(missingID, nil, "test", true); !errors.Is(err, ErrCompanyNotFound) {
 		t.Fatalf("missing add error=%v want ErrCompanyNotFound", err)
 	}
-	if _, _, _, err := companies.UpdateScopeInputsChecked(missingID, nil, "test"); !errors.Is(err, ErrCompanyNotFound) {
+	if _, _, _, err := companies.UpdateScopeInputsChecked(missingID, nil, "test", true); !errors.Is(err, ErrCompanyNotFound) {
 		t.Fatalf("missing update error=%v want ErrCompanyNotFound", err)
 	}
 	if _, err := companies.DeleteCompanyWithAssets(missingID, true); !errors.Is(err, ErrCompanyNotFound) {
@@ -230,13 +233,13 @@ func TestCompanyScopeLimitsAndCheckedErrors(t *testing.T) {
 func TestCompanyScopeCheckedReturnsSystemErrorSeparately(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
+		SkipPGUnavailable(t, err)
 	}
 	companies := d.Companies()
 	if err := d.Close(); err != nil {
 		t.Fatal(err)
 	}
-	_, _, _, validationErrors, err := companies.AddScopeInputsChecked(1, nil, "test")
+	_, _, _, validationErrors, err := companies.AddScopeInputsChecked(1, nil, "test", true)
 	if err == nil {
 		t.Fatal("closed database did not return a system error")
 	}

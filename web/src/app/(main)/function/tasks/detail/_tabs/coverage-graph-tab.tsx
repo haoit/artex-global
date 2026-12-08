@@ -4,40 +4,41 @@ import * as React from "react";
 
 import type { Graph as G6Graph } from "@antv/g6";
 import { AppWindow, Building2, Globe, Link2, type LucideIcon, Radio, RefreshCw, Server, Waypoints } from "lucide-react";
-import { useTranslations } from "next-intl";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { t } from "@/i18n";
 import { api } from "@/lib/api";
+import { statusMeta } from "@/lib/status";
 import type { CoverageAssetRef, CoverageAssetRefs, CoverageGraphEdge, CoverageGraphNode } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-// 每个父节点下、同一类型的子节点默认展示的数量；超出折叠，"展示更多"每次再拉这么多。
+import { coverageGraphReducer, initCoverageGraphState } from "../_state/coverage-graph.reducer";
+
+// Default number of children shown per kind under each parent; the rest fold away, and "Show more" pulls in this many each time.
 const FOLD_LIMIT = 20;
 const FOLD_STEP = 20;
 
 type Kind = CoverageGraphNode["kind"];
 
-// label 은 더 이상 여기 두지 않는다. 노드 유형 이름은 화면에 노출되므로
-// `taskDetail.coverageGraph.kind.*` 에서 번역해 가져온다(캔버스 라벨 포함).
-type KindMeta = { icon: LucideIcon; iconBg: string; hex: string; size: number };
+type KindMeta = { label: string; icon: LucideIcon; iconBg: string; hex: string; size: number };
 
 const kindMeta: Record<Kind, KindMeta> = {
-  company: { icon: Building2, iconBg: "bg-slate-500", hex: "#64748b", size: 46 },
-  root_domain: { icon: Globe, iconBg: "bg-indigo-500", hex: "#6366f1", size: 38 },
-  subdomain: { icon: Waypoints, iconBg: "bg-blue-500", hex: "#3b82f6", size: 30 },
-  ip: { icon: Server, iconBg: "bg-cyan-600", hex: "#0891b2", size: 28 },
-  service: { icon: Radio, iconBg: "bg-amber-500", hex: "#f59e0b", size: 26 },
-  app: { icon: AppWindow, iconBg: "bg-fuchsia-500", hex: "#d946ef", size: 26 },
-  endpoint: { icon: Link2, iconBg: "bg-rose-500", hex: "#f43f5e", size: 20 },
+  company: { label: t("Company"), icon: Building2, iconBg: "bg-slate-500", hex: "#64748b", size: 46 },
+  root_domain: { label: t("Root domain"), icon: Globe, iconBg: "bg-indigo-500", hex: "#6366f1", size: 38 },
+  subdomain: { label: t("Subdomain"), icon: Waypoints, iconBg: "bg-blue-500", hex: "#3b82f6", size: 30 },
+  ip: { label: "IP", icon: Server, iconBg: "bg-cyan-600", hex: "#0891b2", size: 28 },
+  service: { label: t("Service"), icon: Radio, iconBg: "bg-amber-500", hex: "#f59e0b", size: 26 },
+  app: { label: t("App"), icon: AppWindow, iconBg: "bg-fuchsia-500", hex: "#d946ef", size: 26 },
+  endpoint: { label: t("Endpoint"), icon: Link2, iconBg: "bg-rose-500", hex: "#f43f5e", size: 20 },
 };
 
-// G6 节点图标用平台一致的 lucide 图标：把 lucide 的 SVG 路径（v1.22）渲染成白色描边的
-// data URI，作为节点 iconSrc（白色在实色/灰色底上都清晰）。手写内嵌，避免 react-dom/server
-// 在 React19/Next 客户端打包的问题。
+// G6 node icons use the platform's lucide icons: render lucide SVG paths (v1.22) as white-stroked
+// data URIs for node iconSrc (white reads well on both solid and gray fills). Hand-inlined to avoid react-dom/server
+// issues in the React19/Next client bundle.
 function svgUri(inner: string, filled = false): string {
   const attrs = filled
     ? 'fill="#fff" stroke="none"'
@@ -76,7 +77,7 @@ const FOLD_ICON = svgUri(
 );
 
 // ---------------------------------------------------------------------------
-// Folding: full graph → currently-visible node/edge set (自顶向下级联折叠)。
+// Folding: full graph → currently-visible node/edge set (top-down cascading fold).
 // ---------------------------------------------------------------------------
 type FoldNode = {
   fold: true;
@@ -164,7 +165,7 @@ function computeVisible(
 }
 
 // ---------------------------------------------------------------------------
-// G6 数据映射。自定义字段放节点顶层（G6 v5 官方 force 示例约定：style/layout 回调直接读 d.<field>）。
+// G6 data mapping. Custom fields go at the node top level (G6 v5 official force example convention: style/layout callbacks read d.<field> directly).
 // ---------------------------------------------------------------------------
 type G6NodeDatum = {
   id: string;
@@ -180,32 +181,30 @@ function trunc(s: string, n = 26): string {
   return s.length > n ? `${s.slice(0, n - 1)}…` : s;
 }
 
-// 图里的节点文案：服务不显示完整 URL，只显示 端口·标题·状态码；端点只显示 path。
-// 其余类型沿用后端给的 label。
+// Node text in the graph: services omit the full URL and show only port·title·status code; endpoints show only the path.
+// Other kinds reuse the backend-provided label.
 function graphLabel(n: CoverageGraphNode): string {
   if (n.kind === "service") {
     const parts: string[] = [];
     if (n.port) parts.push(`:${n.port}`);
     if (n.page_title) parts.push(n.page_title);
     if (n.status_code) parts.push(String(n.status_code));
-    // biome-ignore lint/nursery/useNullishCoalescing: 표시용 폴백 — 빈 문자열도 다음 후보(ip·label)로 넘겨야 하므로 || 가 의도된 동작이다(?? 는 빈 문자열을 그대로 노출한다)
-    return parts.length ? parts.join(" · ") : n.domain || n.ip || n.label;
+    if (parts.length > 0) return parts.join(" · ");
+    if (n.domain) return n.domain;
+    if (n.ip) return n.ip;
+    return n.label;
   }
   if (n.kind === "endpoint" && n.url) {
     try {
       return new URL(n.url).pathname || "/";
     } catch {
-      /* 非法 URL：回退到完整 label */
+      /* invalid URL: fall back to the full label */
     }
   }
   return n.label;
 }
 
-function toG6Nodes(
-  renderNodes: RenderNode[],
-  kindLabel: (k: Kind) => string,
-  moreLabel: (count: number, k: Kind) => string,
-): G6NodeDatum[] {
+function toG6Nodes(renderNodes: RenderNode[]): G6NodeDatum[] {
   return renderNodes.map((rn) => {
     if (rn.fold) {
       return {
@@ -214,7 +213,7 @@ function toG6Nodes(
         fold: true,
         tested: false,
         inScope: false,
-        lbl: moreLabel(rn.hidden.length, rn.kind),
+        lbl: t("{count} more {kind}", { count: rn.hidden.length, kind: kindMeta[rn.kind].label }),
         size: 24,
       };
     }
@@ -224,17 +223,17 @@ function toG6Nodes(
       fold: false,
       tested: rn.node.tested,
       inScope: rn.node.in_scope,
-      lbl: trunc(graphLabel(rn.node) || kindLabel(rn.kind)),
+      lbl: trunc(graphLabel(rn.node) || kindMeta[rn.kind].label),
       size: kindMeta[rn.kind].size,
     };
   });
 }
 
-// G6 的类型把自定义字段归在 data 下，但官方 force 示例（及运行时）按顶层读 d.<field>。
-// 回调形参用 unknown 满足 G6 签名，内部用 nd() 强转回我们的顶层结构。
+// G6's types put custom fields under data, but the official force examples (and the runtime) read d.<field> at the top level.
+// Callback parameters use unknown to satisfy the G6 signature; nd() casts back to our top-level shape internally.
 const nd = (d: unknown) => d as G6NodeDatum;
 
-// 已测=实色高亮；范围内未测=灰；范围外/折叠=更淡的灰 + 虚线描边。
+// Tested = solid highlight; in scope but untested = gray; out of scope / folded = lighter gray + dashed stroke.
 function nodeFill(d: G6NodeDatum): string {
   if (d.fold) return "#f1f5f9";
   if (!d.inScope) return "#e2e8f0";
@@ -248,7 +247,7 @@ function nodeStroke(d: G6NodeDatum): string {
 }
 
 // ---------------------------------------------------------------------------
-// 抽屉：资产节点看详情；折叠节点看隐藏列表 + "展示更多"。
+// Drawers: asset nodes show details; fold nodes show the hidden list + "Show more".
 // ---------------------------------------------------------------------------
 function DetailRow({ label, children }: { label: string; children: React.ReactNode }) {
   if (children === undefined || children === null || children === "") return null;
@@ -261,7 +260,6 @@ function DetailRow({ label, children }: { label: string; children: React.ReactNo
 }
 
 function RefList({ title, items }: { title: string; items: CoverageAssetRef[] }) {
-  const t = useTranslations("taskDetail.coverageGraph");
   if (items.length === 0) return null;
   return (
     <div>
@@ -275,11 +273,15 @@ function RefList({ title, items }: { title: string; items: CoverageAssetRef[] })
             className="flex flex-wrap items-start gap-2 rounded-md bg-muted/50 px-2 py-1.5 text-xs"
           >
             <span className="shrink-0 font-mono text-muted-foreground">#{r.id}</span>
-            {r.state && <span className="shrink-0 text-muted-foreground">{r.state}</span>}
+            {r.state && (
+              <span className="shrink-0 text-muted-foreground">
+                {statusMeta(r.kind === "intent" ? "intent" : "node", r.state).label}
+              </span>
+            )}
             <span className="min-w-32 flex-1 break-words text-foreground">{r.summary || "—"}</span>
             {r.inherited && r.source_task_id && (
               <Badge variant="outline" className="shrink-0">
-                {t("sheet.refSource", { id: r.source_task_id })}
+                {t("Source #{id} · read-only", { id: r.source_task_id })}
               </Badge>
             )}
           </div>
@@ -298,10 +300,8 @@ function AssetSheet({
   taskId: string;
   onOpenChange: (open: boolean) => void;
 }) {
-  const t = useTranslations("taskDetail.coverageGraph");
   const meta = node ? kindMeta[node.kind] : null;
   const Icon = meta?.icon;
-  const kindLabel = node ? t(`kind.${node.kind}`) : "";
   const raw = node ? JSON.stringify(node, null, 2) : "";
   const [refs, setRefs] = React.useState<CoverageAssetRefs | null>(null);
 
@@ -315,7 +315,7 @@ function AssetSheet({
         if (!cancelled) setRefs(r);
       })
       .catch(() => {
-        /* 无关联或出错：不展示该区块 */
+        /* no refs or an error occurred: skip this section */
       });
     return () => {
       cancelled = true;
@@ -334,7 +334,7 @@ function AssetSheet({
                   <Icon className="size-4 text-white" />
                 </span>
                 <div className="min-w-0">
-                  <SheetTitle className="leading-tight">{kindLabel}</SheetTitle>
+                  <SheetTitle className="leading-tight">{meta.label}</SheetTitle>
                   <span className="text-muted-foreground truncate font-mono text-xs" title={node.label}>
                     {node.label}
                   </span>
@@ -344,44 +344,42 @@ function AssetSheet({
             <ScrollArea className="min-h-0 flex-1">
               <div className="flex w-full min-w-0 flex-col gap-4 p-4">
                 <section>
-                  <h4 className="text-muted-foreground mb-1 text-xs font-medium">{t("sheet.attributes")}</h4>
-                  <DetailRow label={t("sheet.attrType")}>{kindLabel}</DetailRow>
-                  <DetailRow label={t("sheet.attrTestState")}>
+                  <h4 className="text-muted-foreground mb-1 text-xs font-medium">{t("Properties")}</h4>
+                  <DetailRow label={t("Type")}>{meta.label}</DetailRow>
+                  <DetailRow label={t("Test status")}>
                     {node.in_scope ? (
                       node.tested ? (
-                        <span className="text-emerald-600 dark:text-emerald-400">{t("sheet.tested")}</span>
+                        <span className="text-emerald-600 dark:text-emerald-400">{t("Tested")}</span>
                       ) : (
-                        <span className="text-neutral-500">{t("sheet.untested")}</span>
+                        <span className="text-neutral-500">{t("Untested")}</span>
                       )
                     ) : (
-                      <span className="text-neutral-400">{t("sheet.outOfScope")}</span>
+                      <span className="text-neutral-400">{t("Out of scope (connecting node)")}</span>
                     )}
                   </DetailRow>
-                  <DetailRow label={t("sheet.attrDomain")}>{node.domain}</DetailRow>
-                  <DetailRow label={t("sheet.attrRootDomain")}>{node.root_domain}</DetailRow>
+                  <DetailRow label={t("Domain")}>{node.domain}</DetailRow>
+                  <DetailRow label={t("Root domain")}>{node.root_domain}</DetailRow>
                   <DetailRow label="IP">{node.ip}</DetailRow>
-                  <DetailRow label={t("sheet.attrPort")}>{node.port ? node.port : undefined}</DetailRow>
+                  <DetailRow label={t("Port")}>{node.port ? node.port : undefined}</DetailRow>
                   <DetailRow label="URL">
                     {node.url ? <span className="font-mono text-xs break-all">{node.url}</span> : undefined}
                   </DetailRow>
-                  <DetailRow label={t("sheet.attrTitle")}>{node.page_title}</DetailRow>
-                  <DetailRow label={t("sheet.attrStatusCode")}>
-                    {node.status_code ? node.status_code : undefined}
-                  </DetailRow>
-                  <DetailRow label={t("sheet.attrApp")}>{node.app_name}</DetailRow>
-                  <DetailRow label={t("sheet.attrAssetId")}>
+                  <DetailRow label={t("Title")}>{node.page_title}</DetailRow>
+                  <DetailRow label={t("Status code")}>{node.status_code ? node.status_code : undefined}</DetailRow>
+                  <DetailRow label={t("App")}>{node.app_name}</DetailRow>
+                  <DetailRow label={t("Asset ID")}>
                     {node.asset_id ? <span className="font-mono text-xs">{node.asset_id}</span> : undefined}
                   </DetailRow>
                 </section>
                 {refs && (refs.intents.length > 0 || refs.facts.length > 0 || refs.findings.length > 0) && (
                   <section className="flex flex-col gap-3 border-t pt-3">
-                    <RefList title={t("sheet.refIntents")} items={refs.intents} />
-                    <RefList title={t("sheet.refFacts")} items={refs.facts} />
-                    <RefList title={t("sheet.refFindings")} items={refs.findings} />
+                    <RefList title={t("Related intents")} items={refs.intents} />
+                    <RefList title={t("Related facts")} items={refs.facts} />
+                    <RefList title={t("Related findings")} items={refs.findings} />
                   </section>
                 )}
                 <section className="border-t pt-3">
-                  <h4 className="text-muted-foreground mb-1.5 text-xs font-medium">{t("sheet.rawData")}</h4>
+                  <h4 className="text-muted-foreground mb-1.5 text-xs font-medium">{t("Raw data")}</h4>
                   <pre className="bg-muted/50 text-foreground max-w-full overflow-hidden rounded-md border p-3 font-mono text-xs leading-relaxed break-all whitespace-pre-wrap">
                     {raw}
                   </pre>
@@ -406,10 +404,8 @@ function FoldSheet({
   onShowMore: (groupId: string) => void;
   onPick: (n: CoverageGraphNode) => void;
 }) {
-  const t = useTranslations("taskDetail.coverageGraph");
   const meta = fold ? kindMeta[fold.kind] : null;
   const Icon = meta?.icon;
-  const kindLabel = fold ? t(`kind.${fold.kind}`) : "";
   return (
     <Sheet open={fold !== null} onOpenChange={onOpenChange}>
       <SheetContent side="right" className="flex w-full flex-col gap-0 p-0 data-[side=right]:sm:max-w-md">
@@ -417,9 +413,11 @@ function FoldSheet({
           <>
             <SheetHeader className="border-b p-4">
               <SheetTitle className="text-base">
-                {t("sheet.foldTitle", { kind: kindLabel, count: fold.hidden.length })}
+                {t("Hidden {kind} ({count})", { kind: meta.label, count: fold.hidden.length })}
               </SheetTitle>
-              <p className="text-muted-foreground text-xs">{t("sheet.foldHint")}</p>
+              <p className="text-muted-foreground text-xs">
+                {t('Tested items are shown first. Click "Show more" to pull the next batch into the graph.')}
+              </p>
             </SheetHeader>
             <ScrollArea className="min-h-0 flex-1">
               <div className="flex flex-col gap-1 p-3">
@@ -448,7 +446,7 @@ function FoldSheet({
             </ScrollArea>
             <div className="border-t p-3">
               <Button className="w-full" variant="outline" onClick={() => onShowMore(fold.groupId)}>
-                {t("sheet.showMore", { step: FOLD_STEP })}
+                {t("Show more (+{count})", { count: FOLD_STEP })}
               </Button>
             </div>
           </>
@@ -460,25 +458,13 @@ function FoldSheet({
 
 // ---------------------------------------------------------------------------
 function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; coverageEnabled?: boolean }) {
-  const [data, setData] = React.useState<{
-    nodes: CoverageGraphNode[];
-    edges: CoverageGraphEdge[];
-  } | null>(null);
-  const [expanded, setExpanded] = React.useState<Map<string, number>>(new Map());
-  const [selectedAsset, setSelectedAsset] = React.useState<CoverageGraphNode | null>(null);
-  const [selectedFoldId, setSelectedFoldId] = React.useState<string | null>(null);
-  const [loading, setLoading] = React.useState(true);
-
-  const t = useTranslations("taskDetail.coverageGraph");
-  const kindLabel = React.useCallback((k: Kind) => t(`kind.${k}`), [t]);
-  const moreLabel = React.useCallback(
-    (count: number, k: Kind) => t("graph.moreCount", { kind: t(`kind.${k}`), count }),
-    [t],
-  );
+  const [state, dispatch] = React.useReducer(coverageGraphReducer, undefined, initCoverageGraphState);
+  const { data, expanded, loading } = state;
+  const { asset: selectedAsset, foldId: selectedFoldId } = state.selection;
 
   const containerRef = React.useRef<HTMLDivElement>(null);
   const graphRef = React.useRef<G6Graph | null>(null);
-  // click 处理需要最新的 key→RenderNode 映射（G6 事件回调闭包外读 ref）。
+  // The click handler needs the latest key→RenderNode map (G6 event callbacks read it via ref).
   const renderMapRef = React.useRef<Map<string, RenderNode>>(new Map());
   const gDataRef = React.useRef<{ nodes: G6NodeDatum[]; edges: { source: string; target: string }[] }>({
     nodes: [],
@@ -486,19 +472,19 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
   });
 
   const fetchGraph = React.useCallback(() => {
-    setLoading(true);
+    dispatch({ type: "fetchStarted" });
     api
       .taskCoverageGraph(taskId)
       .then((g) => {
-        // 资产覆盖度功能关闭(B1)：仍出图(范围内资产/company 关联依旧可见)，但抹平
-        // tested 状态——不显示测试进度、不做已测高亮。
+        // Asset coverage disabled (B1): the graph still renders (in-scope assets/company links remain visible), but
+        // tested state is flattened away — no test progress and no tested highlight.
         const nodes = coverageEnabled ? (g.nodes ?? []) : (g.nodes ?? []).map((n) => ({ ...n, tested: false }));
-        setData({ nodes, edges: g.edges ?? [] });
+        dispatch({ type: "fetched", data: { nodes, edges: g.edges ?? [] } });
       })
       .catch(() => {
-        /* 保留上一次数据 */
+        /* keep the previous data */
       })
-      .finally(() => setLoading(false));
+      .finally(() => dispatch({ type: "fetchFinished" }));
   }, [taskId, coverageEnabled]);
 
   React.useEffect(() => {
@@ -513,7 +499,7 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
     [data, expanded],
   );
 
-  // 结构签名：只在可见节点/边集合变化时重建图 + 重跑布局，避免无谓抖动。
+  // Structure signature: rebuild the graph and re-run layout only when the visible node/edge set changes, to avoid needless jitter.
   const sig = React.useMemo(
     () =>
       `${renderNodes
@@ -523,9 +509,9 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
     [renderNodes, renderEdges],
   );
 
-  // 维护 gDataRef + renderMapRef（供事件与图数据应用读取）。
+  // Maintain gDataRef + renderMapRef (read by events and graph data application).
   gDataRef.current = {
-    nodes: toG6Nodes(renderNodes, kindLabel, moreLabel),
+    nodes: toG6Nodes(renderNodes),
     edges: renderEdges.map((e) => ({ source: e.src, target: e.dst })),
   };
   const rmap = new Map<string, RenderNode>();
@@ -536,15 +522,15 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
     const graph = graphRef.current;
     if (!graph || graph.destroyed) return;
     graph.setData(gDataRef.current);
-    // render() 异步跑 d3-force 布局;若组件在布局落地前被卸载/销毁,g6 会在已清空的
-    // context 上访问 transform 抛错(见 runtime/layout transformDataAfterLayout)。这是纯
-    // teardown 竞态,吞掉它,不影响功能;真正的渲染错误(图未销毁)仍打日志。
+    // render() runs the d3-force layout asynchronously; if the component unmounts/destroys before
+    // the layout lands, g6 throws accessing transform on the cleared context (see runtime/layout transformDataAfterLayout). This is a pure
+    // teardown race — swallow it, functionality is unaffected; real render errors (graph not destroyed) are still logged.
     void graph.render().catch((err) => {
       if (!graph.destroyed) console.error("[coverage-graph] render:", err);
     });
   }, []);
 
-  // 建图（一次）。动态 import 避开 SSR/静态导出期的 window 依赖。
+  // Build the graph (once). Dynamic import avoids the window dependency during SSR/static export.
   React.useEffect(() => {
     let destroyed = false;
     let graph: G6Graph | null = null;
@@ -584,7 +570,7 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
           collide: { radius: (d: unknown) => (nd(d).size ? nd(d).size : 20) + 8 },
           link: {
             distance: (edge: unknown) => {
-              // 顶层（公司/根域名）离子节点远一点，叶子近一点。edge.source 可能是 id 或已解析节点。
+              // Top levels (company/root domain) sit farther from child nodes, leaves closer. edge.source may be an id or an already-resolved node.
               const s = (edge as { source: string | { id?: string } }).source;
               const srcId = typeof s === "string" ? s : (s?.id ?? "");
               const src = renderMapRef.current.get(srcId);
@@ -603,37 +589,33 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
         if (!id) return;
         const rn = renderMapRef.current.get(id);
         if (!rn) return;
-        if (rn.fold) setSelectedFoldId(rn.key);
-        else setSelectedAsset(rn.node);
+        if (rn.fold) dispatch({ type: "foldSelected", foldId: rn.key });
+        else dispatch({ type: "assetSelected", asset: rn.node });
       });
       graphRef.current = graph;
       applyData();
     })();
     return () => {
       destroyed = true;
-      // 先停布局再销毁:尽量缩短"布局在飞、context 被清空"的竞态窗口。
+      // Stop the layout before destroying: shrink the race window between "layout in flight" and "context cleared".
       try {
         graph?.stopLayout();
       } catch {
-        /* 图可能尚未建成或已无布局上下文 */
+        /* the graph may not be built yet or may have no layout context */
       }
       graph?.destroy();
       graphRef.current = null;
     };
   }, [applyData]);
 
-  // 可见集合变化 → 重新灌数据 + 布局。sig 只作为重排触发器（applyData 读 gDataRef）。
-  // biome-ignore lint/correctness/useExhaustiveDependencies: sig 是刻意的重排触发依赖
+  // Visible set changed → re-feed data + layout. sig is only a re-layout trigger (applyData reads gDataRef).
+  // biome-ignore lint/correctness/useExhaustiveDependencies: sig is a deliberate re-layout trigger dependency
   React.useEffect(() => {
     applyData();
   }, [sig, applyData]);
 
   const showMore = React.useCallback((groupId: string) => {
-    setExpanded((prev) => {
-      const m = new Map(prev);
-      m.set(groupId, (m.get(groupId) ?? FOLD_LIMIT) + FOLD_STEP);
-      return m;
-    });
+    dispatch({ type: "foldExpanded", groupId, defaultShown: FOLD_LIMIT, step: FOLD_STEP });
   }, []);
 
   const selectedFold =
@@ -641,7 +623,7 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
       ? ((renderNodes.find((n) => n.fold && n.key === selectedFoldId) as FoldNode | undefined) ?? null)
       : null;
   React.useEffect(() => {
-    if (selectedFoldId != null && !selectedFold) setSelectedFoldId(null);
+    if (selectedFoldId != null && !selectedFold) dispatch({ type: "foldSelected", foldId: null });
   }, [selectedFoldId, selectedFold]);
 
   const total = data?.nodes.length ?? 0;
@@ -652,24 +634,26 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
     <div className="relative h-full w-full">
       <div ref={containerRef} className="h-full w-full" />
 
-      {/* 图例 + 统计 + 刷新（叠加层） */}
+      {/* Legend + stats + refresh (overlay) */}
       <div className="bg-card/95 pointer-events-auto absolute top-3 left-3 flex max-w-[340px] flex-col gap-2.5 rounded-lg border p-3 text-xs shadow-sm backdrop-blur">
         <div className="flex items-center justify-between gap-3">
           {total > 0 ? (
             <span className="text-muted-foreground">
-              {t("graph.scopeIn")} <span className="text-foreground font-semibold tabular-nums">{inScope}</span>
+              {t("In scope")} <span className="text-foreground font-semibold tabular-nums">{inScope}</span>
               {coverageEnabled && (
                 <>
                   {" "}
-                  · {t("graph.tested")}{" "}
+                  · {t("Tested")}{" "}
                   <span className="font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">{tested}</span>
                 </>
               )}
             </span>
           ) : (
-            <span className="text-muted-foreground">{loading ? t("graph.loading") : t("graph.empty")}</span>
+            <span className="text-muted-foreground">
+              {loading ? t("Loading…") : t("No in-scope assets yet (anchor the task scope first)")}
+            </span>
           )}
-          <Button variant="ghost" size="icon" className="size-6" onClick={fetchGraph} title={t("graph.refresh")}>
+          <Button variant="ghost" size="icon" className="size-6" onClick={fetchGraph} title={t("Refresh")}>
             <RefreshCw className={cn("size-3.5", loading && "animate-spin")} />
           </Button>
         </div>
@@ -682,7 +666,7 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
                 <span className={cn("flex size-4 items-center justify-center rounded", m.iconBg)}>
                   <Icon className="size-2.5 text-white" />
                 </span>
-                {t(`kind.${k}`)}
+                {m.label}
               </span>
             );
           })}
@@ -691,30 +675,35 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
           {coverageEnabled && (
             <>
               <span className="inline-flex items-center gap-1.5">
-                <span className="size-3 rounded-full bg-emerald-500" /> {t("graph.legendTested")}
+                <span className="size-3 rounded-full bg-emerald-500" /> {t("Tested (highlighted)")}
               </span>
               <span className="inline-flex items-center gap-1.5">
-                <span className="size-3 rounded-full bg-neutral-400" /> {t("graph.legendUntested")}
+                <span className="size-3 rounded-full bg-neutral-400" /> {t("Untested")}
               </span>
             </>
           )}
           <span className="inline-flex items-center gap-1.5">
             <span className="size-3 rounded-full border border-dashed border-neutral-400 bg-neutral-200" />{" "}
-            {t("graph.legendOutOfScope")}
+            {t("Out of scope")}
           </span>
         </div>
-        <p className="text-muted-foreground/80 border-border/60 border-t pt-2 leading-relaxed">{t("graph.hint")}</p>
+        <p className="text-muted-foreground/80 border-border/60 border-t pt-2 leading-relaxed">
+          {t(
+            'Force-directed layout; drag nodes and scroll to zoom. The gray "⋯" is a fold node — click it to expand more.',
+          )}
+        </p>
       </div>
 
-      <AssetSheet node={selectedAsset} taskId={taskId} onOpenChange={(o) => !o && setSelectedAsset(null)} />
+      <AssetSheet
+        node={selectedAsset}
+        taskId={taskId}
+        onOpenChange={(o) => !o && dispatch({ type: "assetSelected", asset: null })}
+      />
       <FoldSheet
         fold={selectedFold}
-        onOpenChange={(o) => !o && setSelectedFoldId(null)}
+        onOpenChange={(o) => !o && dispatch({ type: "foldSelected", foldId: null })}
         onShowMore={showMore}
-        onPick={(n) => {
-          setSelectedFoldId(null);
-          setSelectedAsset(n);
-        }}
+        onPick={(n) => dispatch({ type: "foldItemPicked", asset: n })}
       />
     </div>
   );

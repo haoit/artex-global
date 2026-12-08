@@ -10,13 +10,6 @@ import (
 
 const maxTaskAssetRequestBytes = 512 << 10
 
-// 작업 자산 API 가 사용자에게 돌려주는 오류 응답 문구. 필드명(scope·asset_ids)은
-// 요청 본문 키라 원문 그대로 두고, 사람이 읽는 메시지만 한국어로 둔다.
-const (
-	errTaskAssetRequestTooLarge = "요청 본문이 너무 큽니다"
-	errTaskAssetScopeConflict   = "scope 와 asset_ids 는 동시에 제출할 수 없습니다"
-)
-
 func writeTaskAssetError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, db.ErrTaskAssetInvalid):
@@ -40,10 +33,10 @@ func (s *Server) attachTaskAssets(w http.ResponseWriter, r *http.Request) {
 		SourceSummary string             `json:"source_summary"`
 		Scope         companyScopeInputs `json:"scope"`
 	}
-	if err := decode(r, &request); err != nil {
+	if err := decode(w, r, &request); err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
-			writeErr(w, http.StatusRequestEntityTooLarge, errTaskAssetRequestTooLarge)
+			writeErr(w, http.StatusRequestEntityTooLarge, "request body too large")
 		} else {
 			writeErr(w, http.StatusBadRequest, err.Error())
 		}
@@ -52,7 +45,7 @@ func (s *Server) attachTaskAssets(w http.ResponseWriter, r *http.Request) {
 	request.SourceSummary = strings.TrimSpace(request.SourceSummary)
 	taskID, _ := parseTaskID(task.ID)
 	if request.Scope != nil && len(request.AssetIDs) > 0 {
-		writeErr(w, http.StatusBadRequest, errTaskAssetScopeConflict)
+		writeErr(w, http.StatusBadRequest, "scope and asset_ids cannot be submitted together")
 		return
 	}
 	if request.Scope != nil {

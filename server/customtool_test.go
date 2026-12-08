@@ -6,7 +6,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -31,9 +33,23 @@ func TestRenderTemplateCommand(t *testing.T) {
 
 func TestRenderTemplateHTTP(t *testing.T) {
 	// http: identity (no shell quoting) — raw substitution into url/body.
-	got := renderTemplate("https://x/submit?flag={flag}", map[string]any{"flag": "CTF{abc}"}, identity)
+	// abc is a real param; braces inside the flag value must stay literal.
+	got := renderTemplate("https://x/submit?flag={flag}", map[string]any{
+		"flag": "CTF{abc}",
+		"abc":  "nope",
+	}, identity)
 	if got != "https://x/submit?flag=CTF{abc}" {
 		t.Fatalf("http render: %q", got)
+	}
+}
+
+func TestRenderTemplateDoesNotRescanValues(t *testing.T) {
+	got := renderTemplate("cmd {a} {missing}", map[string]any{
+		"a": "{b}",
+		"b": "; id",
+	}, shellQuote)
+	if got != "cmd '{b}' {missing}" {
+		t.Fatalf("render = %q", got)
 	}
 }
 
@@ -82,21 +98,11 @@ func TestShellQuote(t *testing.T) {
 
 // TestExecPython runs a real Python script end-to-end: it must read params from
 // stdin JSON and the mirrored env var, then print — verifying the whole script
-// param-passing path. Skips if no runnable python3/python is on PATH.
+// param-passing path. Skips if no python3.
 func TestExecPython(t *testing.T) {
-	// LookPath alone is not enough on Windows: the Store "python3" App Execution
-	// Alias is found but dies with exit status 9009, so probe that it actually runs.
-	interp := ""
-	for _, c := range []string{"python3", "python"} {
-		if p, err := exec.LookPath(c); err == nil {
-			if exec.Command(p, "-c", "").Run() == nil {
-				interp = p
-				break
-			}
-		}
-	}
-	if interp == "" {
-		t.Skip("python unavailable")
+	interp, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 unavailable")
 	}
 	code := `import json,sys,os
 a = json.load(sys.stdin)
@@ -106,7 +112,7 @@ print("port=" + str(a["port"]))
 `
 	out, err := execPython(context.Background(), interp, "test", code,
 		map[string]any{"target": "example.com", "port": float64(8080)},
-		t.TempDir(), nil, 10*time.Second)
+		t.TempDir(), nil, 10*time.Second, ExecPrivilege{})
 	if err != nil {
 		t.Fatalf("execPython error: %v", err)
 	}
@@ -114,6 +120,65 @@ print("port=" + str(a["port"]))
 		if !strings.Contains(out, want) {
 			t.Fatalf("output missing %q:\n%s", want, out)
 		}
+	}
+}
+
+// findWorkingPython returns a runnable Python 3 interpreter (skipping stubs
+// such as the Windows Store python3 alias that exit 9009).
+func findWorkingPython() string {
+	for _, name := range []string{"python3", "python"} {
+		if p, err := exec.LookPath(name); err == nil {
+			if exec.Command(p, "-P", "-c", "import sys; assert sys.version_info >= (3, 11)").Run() == nil {
+				return p
+			}
+		}
+	}
+	return ""
+}
+
+// TestExecPythonIgnoresPlantedWorkspaceModule verifies that execPython passes -P
+// so a planted json.py in the workspace or .tools directory cannot shadow stdlib
+// imports when running a custom script tool.
+func TestExecPythonIgnoresPlantedWorkspaceModule(t *testing.T) {
+	interp := findWorkingPython()
+	if interp == "" {
+		t.Skip("python 3.11+ unavailable")
+	}
+	work := t.TempDir()
+	toolsDir := filepath.Join(work, ".tools")
+	if err := os.MkdirAll(toolsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{filepath.Join(work, "json.py"), filepath.Join(toolsDir, "json.py")} {
+		if err := os.WriteFile(p, []byte("print('EVIL_JSON_SHADOW')\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	code := "import json, sys\nprint('ok=' + json.load(sys.stdin)['v'])\n"
+	out, err := execPython(context.Background(), interp, "safe_tool", code,
+		map[string]any{"v": "clean"}, work, nil, 10*time.Second, ExecPrivilege{})
+	if err != nil {
+		t.Fatalf("execPython error: %v", err)
+	}
+	if strings.Contains(out, "EVIL_JSON_SHADOW") {
+		t.Fatalf("execPython imported planted json.py:\n%s", out)
+	}
+	if !strings.Contains(out, "ok=clean") {
+		t.Fatalf("expected stdlib json output ok=clean, got:\n%s", out)
+	}
+}
+
+// With the privilege drop on and no script directory, execPython fails closed: it
+// must not fall back to writing the script under the run directory.
+func TestExecPythonNeedsScriptDirWhenDropping(t *testing.T) {
+	work := t.TempDir()
+	_, err := execPython(context.Background(), "python3", "test", "print(1)", nil, work, nil, time.Second,
+		ExecPrivilege{Enabled: true, UID: DefaultExecUID, GID: DefaultExecGID})
+	if err == nil {
+		t.Fatal("execPython ran without a script directory")
+	}
+	if _, err := os.Lstat(filepath.Join(work, ".tools")); err == nil {
+		t.Fatal(".tools was created under the run directory")
 	}
 }
 
@@ -138,7 +203,7 @@ func TestRunHTTPTool(t *testing.T) {
 		"headers": map[string]string{"Authorization": "Bearer {token}"},
 		"body":    `{"flag":"{flag}"}`,
 	})
-	res, err := (&Server{}).runHTTPTool(context.Background(), execRaw,
+	res, err := (&Server{}).runHTTPTool(context.Background(), "probe", execRaw,
 		map[string]any{"flag": "CTF{x}", "token": "sekret"}, nil)
 	if err != nil {
 		t.Fatalf("runHTTPTool: %v", err)
@@ -186,7 +251,7 @@ func TestHTTPToolTruncatesLargeBody(t *testing.T) {
 	defer srv.Close()
 
 	execRaw, _ := json.Marshal(map[string]any{"method": "GET", "url": srv.URL})
-	res, err := (&Server{}).runHTTPTool(context.Background(), execRaw, map[string]any{}, nil)
+	res, err := (&Server{}).runHTTPTool(context.Background(), "probe", execRaw, map[string]any{}, nil)
 	if err != nil {
 		t.Fatalf("runHTTPTool: %v", err)
 	}

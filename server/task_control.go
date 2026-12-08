@@ -3,8 +3,9 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"strings"
 
@@ -13,24 +14,6 @@ import (
 )
 
 const maxBatchControlIDs = 100
-
-// 사용자에게 노출되는 작업·의도 제어 오류 문구(한국어화, F3b). 식별자·enum(paused 등)·
-// %w 래핑은 원문 그대로 둔다. applyTaskControlWithCause 의 문구는 단건(controlTask)·
-// 배치(controlTasksBatch) 제어 응답이 주 용도이며, 오케스트레이터 pause 도구
-// (orchestration.go)가 err.Error() 를 재참조할 때도 같은 문구가 쓰인다.
-const (
-	errTaskCtrlDeleting      = "작업을 삭제하는 중이라 제어할 수 없습니다"
-	errTaskCtrlTerminalPause = "종료된 작업은 일시정지할 수 없습니다"
-	errTaskCtrlAlreadyPaused = "작업이 이미 일시정지되어 있습니다"
-	errTaskCtrlBatchSizeFmt  = "task_ids 개수는 1~%d개여야 합니다"
-
-	errIntentCtrlInheritedReadonly = "상속된 의도는 읽기 전용이라 제어할 수 없습니다"
-	errIntentCtrlOnlyRunningPause  = "실행 중인 의도만 일시정지할 수 있습니다"
-	errIntentCtrlOnlyPausedResume  = "일시정지된 의도만 재개할 수 있습니다"
-	errIntentCtrlStateConflictFmt  = "%w: 의도가 더 이상 paused 상태가 아닙니다"
-	errIntentCtrlOnlyDeletable     = "대기 중·실행 중·일시정지 상태의 의도만 삭제할 수 있습니다"
-	errIntentCtrlReasonRequired    = "삭제 사유를 입력하세요"
-)
 
 type taskControlResult struct {
 	ID     string `json:"id"`
@@ -122,18 +105,18 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		defer s.concMu.Unlock()
 		current, exists := s.m.Task(t.ID)
 		if !exists || current != t || s.engine.IsDeleting(t.ID) {
-			return out, fmt.Errorf(errTaskCtrlDeleting)
+			return out, fmt.Errorf("task is being deleted, control unavailable")
 		}
 		if !s.engine.beginTaskOperation(t.ID) {
-			return out, fmt.Errorf(errTaskCtrlDeleting)
+			return out, fmt.Errorf("task is being deleted, control unavailable")
 		}
 		defer s.engine.decInflight(t.ID)
 		lifecycle := t.lifecycleSnapshot()
 		if isTerminalStatus(lifecycle.Status) {
-			return out, fmt.Errorf(errTaskCtrlTerminalPause)
+			return out, fmt.Errorf("cannot pause a task in a terminal state")
 		}
 		if lifecycle.Paused {
-			return out, fmt.Errorf(errTaskCtrlAlreadyPaused)
+			return out, fmt.Errorf("task is already paused")
 		}
 		wasQueued := lifecycle.Queued
 		wasEnginePaused := s.engine.IsPaused(t.ID)
@@ -142,8 +125,13 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		}
 		s.engine.Pause(t.ID, pauseCause)
 		if err := s.m.ApplyTaskPause(t.ID); err != nil {
-			if !wasEnginePaused && !wasQueued {
+			// A safety pause must remain fail-closed if persistence fails. The
+			// operator can retry pause or explicitly resume after recovery.
+			if !wasEnginePaused && !wasQueued && !errors.Is(pauseCause, agent.AbortSandboxUnavailable) {
 				s.engine.Resume(t)
+			}
+			if errors.Is(pauseCause, agent.AbortSandboxUnavailable) {
+				s.cancelTaskChat(t.ID, pauseCause)
 			}
 			return out, err
 		}
@@ -154,21 +142,58 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		out.Paused, out.Status = true, "paused"
 		go s.reconcileConcurrency()
 	case "resume":
+		// Admission lifts the pause through Engine.Resume, or keeps it as the
+		// queue barrier until the task is dequeued. Then the operator's resume
+		// also clears the planner recovery state.
 		queued, err := s.admitPausedTask(t)
 		if err != nil {
 			return out, err
 		}
+		if s.engine.beginTaskOperation(t.ID) {
+			s.engine.ResumePlanning(t)
+			s.engine.decInflight(t.ID)
+		}
 		out.Queued = queued
 		out.Status = map[bool]string{true: "queued", false: "running"}[queued]
+	case "resume_planning":
+		// A paused task takes the full resume, which clears the planner
+		// recovery state as well. Otherwise only planning is resumed.
+		if t.lifecycleSnapshot().Paused {
+			return s.applyTaskControlWithCause(t, "resume", pauseCause)
+		}
+		s.concMu.Lock()
+		defer s.concMu.Unlock()
+		current, exists := s.m.Task(t.ID)
+		if !exists || current != t || s.engine.IsDeleting(t.ID) {
+			return out, fmt.Errorf("task is being deleted, control unavailable")
+		}
+		if !s.engine.beginTaskOperation(t.ID) {
+			return out, fmt.Errorf("task is being deleted, control unavailable")
+		}
+		defer s.engine.decInflight(t.ID)
+		lifecycle := t.lifecycleSnapshot()
+		if isTerminalStatus(lifecycle.Status) {
+			return out, fmt.Errorf("a terminal task cannot resume planning")
+		}
+		if lifecycle.Paused {
+			return out, fmt.Errorf("task was paused meanwhile, resume it instead")
+		}
+		// A queued task keeps its Engine pause: it is the admission barrier,
+		// lifted when the task is dequeued.
+		if !lifecycle.Queued {
+			s.engine.Resume(t)
+		}
+		s.engine.ResumePlanning(t)
+		out.Queued = lifecycle.Queued
+		out.Status = map[bool]string{true: "queued", false: "running"}[lifecycle.Queued]
 	default:
-		return out, fmt.Errorf("action must be pause|resume")
+		return out, fmt.Errorf("action must be pause|resume|resume_planning")
 	}
-	log.Printf("[task] #%s %s", t.ID, logT(map[string]string{"pause": "일시정지됨", "resume": "재개됨"}[action]))
+	slog.Info("[task] task state changed", "task_id", t.ID, "action", map[string]string{"pause": "paused", "resume": "resumed", "resume_planning": "planning resumed"}[action])
 	return out, nil
 }
 
-// intentSummaryOf 는 의도 payload 에서 summary 를 꺼낸다. 하드 삭제로 의도 노드가
-// 사라지기 전에 삭제 알림이 그 값을 보관해 둘 수 있게 한다.
+// intentSummaryOf extracts the summary from the intent payload so the deletion notification has a record before the intent node disappears (hard delete).
 func intentSummaryOf(n *db.Node) string {
 	if n == nil {
 		return ""
@@ -190,7 +215,7 @@ func (s *Server) applyIntentControl(ctx context.Context, t *Task, iid int64, act
 	}
 	if node == nil {
 		if inherited, sourceErr := t.Store.GetNodeWithSources(iid); sourceErr == nil && inherited != nil && inherited.Inherited {
-			return out, fmt.Errorf(errIntentCtrlInheritedReadonly)
+			return out, fmt.Errorf("inherited intents are read-only and cannot be controlled")
 		}
 		return out, fmt.Errorf("intent not found")
 	}
@@ -198,40 +223,46 @@ func (s *Server) applyIntentControl(ctx context.Context, t *Task, iid int64, act
 		return out, fmt.Errorf("node is not an intent")
 	}
 	switch action {
-	case "pause":
+	case "pause", "pause_handoff":
 		if node.State != "running" {
-			return out, fmt.Errorf(errIntentCtrlOnlyRunningPause)
+			return out, fmt.Errorf("only running intents can be paused")
 		}
-		if err := s.engine.ControlWork(ctx, iid, "pause"); err != nil {
-			return out, err
+		var ctrlErr error
+		if action == "pause_handoff" {
+			ctrlErr = s.engine.ControlWorkWithCause(ctx, iid, "pause", agent.AbortOperatorHandoff)
+		} else {
+			ctrlErr = s.engine.ControlWork(ctx, iid, "pause")
+		}
+		if ctrlErr != nil {
+			return out, ctrlErr
 		}
 		out.State = "paused"
 	case "resume":
 		if node.State != "paused" {
-			return out, fmt.Errorf(errIntentCtrlOnlyPausedResume)
+			return out, fmt.Errorf("only paused intents can be resumed")
 		}
 		changed, err := t.Store.CompareAndSetIntentState(iid, "paused", "open")
 		if err != nil {
 			return out, err
 		}
 		if !changed {
-			return out, fmt.Errorf(errIntentCtrlStateConflictFmt, db.ErrIntentStateConflict)
+			return out, fmt.Errorf("%w: intent is no longer in the paused state", db.ErrIntentStateConflict)
 		}
 		t.Notify()
 		out.State = "open"
 	case "cancel":
-		// 삭제는 두 가지 모드를 지원한다:
-		//   soft(기본값, 소프트 삭제): 의도를 state='deleted' 로 멈추고 삭제 사유를 delete_reason
-		//     필드에 기록하며, 의도 노드와 모든 산출물·혈통(lineage)을 보존하고 그래프에 fact 를 따로 달지 않는다.
-		//   hard(하드 삭제): 해당 의도와 "그 의도만이 지탱하는" 전용 자손 노드를 물리적으로 삭제하며(잎까지
-		//     연쇄), 고아 데이터가 남지 않게 한다. 공유 노드·goal·작업 루트 사실은 보존한다.
-		// 두 모드 모두 cancelled 로 planner 에게 알려(의도 내용 + 삭제 사유), 그에 따라 다시 계획하게 한다.
+		// Deletion supports two modes:
+		//   soft (default, soft delete): the intent moves to state='deleted', the deletion
+		//     reason goes into the delete_reason field; the intent node and all outputs/lineage are kept, and no extra fact is hung on the graph.
+		//   hard (hard delete): physically deletes the intent and the exclusive descendants "supported only by it" (cascading to leaves),
+		//     avoiding orphaned data; shared nodes, goals, and the task root fact are kept.
+		// Both modes use the cancelled trigger to inform the planner (intent content + deletion reason) so it can replan accordingly.
 		if node.State != "running" && node.State != "paused" && node.State != "open" {
-			return out, fmt.Errorf(errIntentCtrlOnlyDeletable)
+			return out, fmt.Errorf("only open/running/paused intents can be deleted")
 		}
 		reason = strings.TrimSpace(reason)
 		if reason == "" {
-			return out, fmt.Errorf(errIntentCtrlReasonRequired)
+			return out, fmt.Errorf("a deletion reason is required")
 		}
 		if node.State == "running" {
 			if err := s.engine.ControlWork(ctx, iid, "cancel"); err != nil {
@@ -247,7 +278,7 @@ func (s *Server) applyIntentControl(ctx context.Context, t *Task, iid int64, act
 			s.cancelWorkerSide(t.ID, t.ExpID, iid)
 			t.NotifyCancelled(iid, summary, reason)
 			out.Deleted = &cleanup
-			out.State = "" // 노드가 삭제됨. 프런트엔드는 Deleted 를 보고 목록에서 제거한다.
+			out.State = "" // node deleted; the frontend removes it from the list via Deleted
 		} else {
 			if _, err := t.Store.SoftDeleteIntent(iid, reason); err != nil {
 				return out, err
@@ -278,7 +309,7 @@ func (s *Server) controlTasksBatch(w http.ResponseWriter, r *http.Request) {
 	}
 	taskIDs := normalizeBatchTaskIDs(req.TaskIDs)
 	if len(taskIDs) == 0 || len(taskIDs) > maxBatchControlIDs {
-		writeErr(w, 400, fmt.Sprintf(trMsg(errTaskCtrlBatchSizeFmt), maxBatchControlIDs))
+		writeErr(w, 400, fmt.Sprintf("task_ids count must be 1-%d", maxBatchControlIDs))
 		return
 	}
 	items := make([]batchControlItem, 0, len(taskIDs))

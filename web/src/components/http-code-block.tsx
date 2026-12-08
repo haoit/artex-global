@@ -2,29 +2,23 @@
 import * as React from "react";
 
 import { CheckIcon, CopyIcon, WrapTextIcon } from "lucide-react";
-import { useTranslations } from "next-intl";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { t } from "@/i18n";
+import { httpStatusTone } from "@/lib/status";
 import { cn, copyText } from "@/lib/utils";
 
-function statusTone(status: number) {
-  if (status >= 500) return "text-red-500";
-  if (status >= 400) return "text-amber-500";
-  if (status >= 300) return "text-blue-500";
-  if (status >= 200) return "text-emerald-500";
-  return "text-muted-foreground";
-}
-
 function StartLine({ line }: { line: string }) {
-  const response = /^(HTTP\/\S+)(\s+)(\d{3})(.*)$/.exec(line);
+  // Recorded response heads are "HTTP <status>" without a version (traffic.go).
+  const response = /^(HTTP(?:\/\S+)?)(\s+)(\d{3})(.*)$/.exec(line);
   if (response) {
     return (
       <>
         <span className="text-muted-foreground">{response[1]}</span>
         {response[2]}
-        <span className={statusTone(Number(response[3]))}>{response[3]}</span>
+        <span className={httpStatusTone(Number(response[3]))}>{response[3]}</span>
         {response[4]}
       </>
     );
@@ -58,7 +52,7 @@ function HeaderLine({ line }: { line: string }) {
   );
 }
 
-function JsonBody({ body }: { body: string }) {
+export function JsonBody({ body }: { body: string }) {
   const parts: React.ReactNode[] = [];
   const tokens = /("(?:\\.|[^"\\])*")(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g;
   let cursor = 0;
@@ -79,7 +73,7 @@ function JsonBody({ body }: { body: string }) {
   return parts;
 }
 
-function MarkupBody({ body }: { body: string }) {
+export function MarkupBody({ body }: { body: string }) {
   const parts: React.ReactNode[] = [];
   const tags = /<\/?[A-Za-z][^>]*>|<!--[\s\S]*?-->/g;
   let cursor = 0;
@@ -113,10 +107,9 @@ function HighlightedBody({ body, format }: { body: string; format: BodyFormat })
 }
 
 export function HttpCodeBlock({ raw }: { raw: string }) {
-  const t = useTranslations("trafficEvidence.code");
   const [wrapLines, setWrapLines] = React.useState(true);
   const [copied, setCopied] = React.useState(false);
-  const value = raw || t("empty");
+  const value = raw || t("(empty)");
   const lines = value.replaceAll("\r\n", "\n").split("\n");
   const separator = lines.indexOf("");
   const body = separator >= 0 ? lines.slice(separator + 1).join("\n") : "";
@@ -134,7 +127,7 @@ export function HttpCodeBlock({ raw }: { raw: string }) {
       setCopied(true);
       return;
     }
-    toast.error(t("copyFailed"));
+    toast.error(t("Copy failed; use Ctrl/Cmd+A then copy"));
   };
 
   const renderLine = (line: string, index: number) => {
@@ -153,14 +146,14 @@ export function HttpCodeBlock({ raw }: { raw: string }) {
               type="button"
               variant="ghost"
               size="icon-xs"
-              aria-label={wrapLines ? t("wrapOff") : t("wrapOn")}
+              aria-label={wrapLines ? t("Disable word wrap") : t("Enable word wrap")}
               aria-pressed={wrapLines}
               onClick={() => setWrapLines((current) => !current)}
             >
               <WrapTextIcon />
             </Button>
           </TooltipTrigger>
-          <TooltipContent side="bottom">{wrapLines ? t("wrapOff") : t("wrapOn")}</TooltipContent>
+          <TooltipContent side="bottom">{wrapLines ? t("Disable word wrap") : t("Enable word wrap")}</TooltipContent>
         </Tooltip>
         <Tooltip>
           <TooltipTrigger asChild>
@@ -168,19 +161,19 @@ export function HttpCodeBlock({ raw }: { raw: string }) {
               type="button"
               variant="ghost"
               size="icon-xs"
-              aria-label={copied ? t("copiedPacket") : t("copyPacket")}
+              aria-label={copied ? t("Message copied") : t("Copy message")}
               onClick={() => void copyPacket()}
             >
               {copied ? <CheckIcon /> : <CopyIcon />}
             </Button>
           </TooltipTrigger>
-          <TooltipContent side="bottom">{copied ? t("copied") : t("copyPacket")}</TooltipContent>
+          <TooltipContent side="bottom">{copied ? t("Copied") : t("Copy message")}</TooltipContent>
         </Tooltip>
       </div>
       {/* biome-ignore lint/a11y/useSemanticElements: textarea cannot preserve line numbers and syntax-highlighting markup. */}
       <div
         role="textbox"
-        aria-label={t("label")}
+        aria-label={t("HTTP message code")}
         aria-multiline="true"
         aria-readonly="true"
         tabIndex={0}
