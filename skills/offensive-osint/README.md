@@ -49,7 +49,7 @@ Full trigger list in the SKILL.md frontmatter.
 
 ## What's in it
 
-See the parent [README's "What's inside" table](../../README.md#whats-inside) for the full §-by-§ breakdown.
+See the parent README's "What's inside" table for the full §-by-§ breakdown.
 
 Highlights:
 
@@ -91,7 +91,7 @@ Output: JSONL — one finding per line — `jq`-friendly.
 
 ## Self-test
 
-Run the smoke tests in [`INSTALL.md`, Step 6](../../INSTALL.md#step-6--smoke-test).
+Run the smoke tests in `INSTALL.md`, Step 6.
 
 ## License
 

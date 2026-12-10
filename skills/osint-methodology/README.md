@@ -30,7 +30,7 @@ Full trigger list in the SKILL.md frontmatter.
 
 ## What's in it
 
-See the parent [README's "What's inside" table](../../README.md#whats-inside) for the full §-by-§ breakdown.
+See the parent README's "What's inside" table for the full §-by-§ breakdown.
 
 Highlights:
 
@@ -59,7 +59,7 @@ The full content lives in this `SKILL.md` (or in `docs/full-skills/osint-methodo
 
 ## Self-test
 
-Run the smoke tests in [`INSTALL.md`, Step 6](../../INSTALL.md#step-6--smoke-test) to verify skill behavior after install.
+Run the smoke tests in `INSTALL.md`, Step 6 to verify skill behavior after install.
 
 ## License
 
