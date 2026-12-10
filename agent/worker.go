@@ -54,6 +54,7 @@ type WebSearchOpts struct {
 type Worker struct {
 	findingRecorder     FindingRecorder
 	trafficProofChecker func(ctx context.Context, trafficID string) (bool, error)
+	triage              TriageClient // advisory System-1 dedup client; nil = off
 	prov                llm.Provider
 	model           string
 	workDir         string
@@ -371,6 +372,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	tsx := NewToolSet(ts, name)
 	tsx.SetFindingRecorder(w.findingRecorder)
 	tsx.SetTrafficProofChecker(w.trafficProofChecker)
+	tsx.SetTriageClient(w.triage) // advisory System-1 dedup; nil = off
 	tsx.SetTaskID(taskID)
 	coverageEnabled := as == nil || as.CoverageEnabled(taskID)
 	tsx.SetCoverageEnabled(coverageEnabled)

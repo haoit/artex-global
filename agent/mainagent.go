@@ -20,6 +20,7 @@ import (
 type MainAgent struct {
 	findingRecorder     FindingRecorder
 	trafficProofChecker func(ctx context.Context, trafficID string) (bool, error)
+	triage              TriageClient // advisory System-1 dedup client; nil = off
 	prov                llm.Provider
 	model           string
 	tx              *transcript.Store                      // raw LLM conversation persistence (nil = off)
@@ -114,6 +115,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	tsx := NewToolSet(ts, "human")
 	tsx.SetFindingRecorder(m.findingRecorder)
 	tsx.SetTrafficProofChecker(m.trafficProofChecker)
+	tsx.SetTriageClient(m.triage) // advisory System-1 dedup; nil = off
 	if as != nil {
 		tsx.SetAssetStore(as, as.Companies())
 	}

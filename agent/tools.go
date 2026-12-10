@@ -58,6 +58,11 @@ type ToolSet struct {
 	// through Worker/Planner/MainAgent; nil or any error fails closed. Only
 	// consulted when the opt-in traffic-capture gate is ON.
 	trafficProofChecker func(ctx context.Context, trafficID string) (bool, error)
+	// triage, if set, is the advisory System-1 dedup client consulted in addFinding
+	// after the deterministic fingerprint miss. nil (the default) = no triage: every
+	// failure path falls through to normal registration, so report_finding behaves
+	// exactly as it did before this field existed.
+	triage              TriageClient
 	as                  *db.AssetStore   // asset store (optional; nil = asset tools not available)
 	cs                  *db.CompanyStore // company store (optional)
 	ts                  *db.ExplorationStore
@@ -1349,6 +1354,31 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			}
 			raw, _ := json.Marshal(res)
 			return actool.Text(fmt.Sprintf("finding matched existing finding_id %d (node %d, fingerprint %s) — not registered again\n%s", dup.FindingID, dup.NodeID, dup.Fingerprint, raw)), nil
+		}
+		// Advisory System-1 dedup (#473, opt-in): an ADDITIONAL layer after the
+		// deterministic fingerprint miss, not a replacement. A decision model answers
+		// "is this the same defect as an already-registered one?" cheaply; a confident
+		// duplicate suppresses registration and tells the caller which finding to extend.
+		// GATED + fail-open: t.triage == nil (no profile configured), no existing
+		// findings, transport error, or low confidence all fall through to normal
+		// registration below — so with triage off, report_finding is unchanged.
+		// force_register skips it, matching the fingerprint escape hatch.
+		if !a.ForceRegister {
+			if ans, ok := t.triageDuplicate(ctx, input); ok && triageDuplicateHit(ans) {
+				res := map[string]any{
+					"duplicate_of_finding_id":      ans.DuplicateOf,
+					"duplicate_of_finding_node_id": ans.DuplicateOfNode,
+					"dedup_source":                 "triage",
+					"confidence":                   ans.Confidence,
+					"evidence_status":              "duplicate_not_registered",
+					"note": fmt.Sprintf("System-1 去重判定命中已登记漏洞 finding_id %d（探索节点 %d，置信度 %.2f），未重复登记。"+
+						"要为该漏洞补充证据，调用 update_finding_report 传 finding_id=%d（寻址节点 id，非 findings 表 id）。"+
+						"若确为不同缺陷（不同端点/参数/根因），用 force_register=true 再次调用 report_finding。",
+						ans.DuplicateOf, ans.DuplicateOfNode, ans.Confidence, ans.DuplicateOfNode),
+				}
+				raw, _ := json.Marshal(res)
+				return actool.Text(fmt.Sprintf("finding matched existing finding_id %d (node %d, triage conf %.2f) — not registered again\n%s", ans.DuplicateOf, ans.DuplicateOfNode, ans.Confidence, raw)), nil
+			}
 		}
 		var recorded *db.RecordedFinding
 		if t.findingRecorder != nil {
