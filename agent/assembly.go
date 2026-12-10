@@ -66,6 +66,10 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 	// model-conventional spelling still hits the handler while the model keeps
 	// seeing only the official names. See issue #19.
 	out, def.Deferred = addToolAliases(out, def.Deferred)
+	// Tool RAG: a lexical projection of the finalized, already-bound tool list.
+	// Off unless ARTEX_TOOL_RAG is enabled; the query comes from the context
+	// (WithToolQuery), so default behavior is unchanged.
+	out = applyToolRAG(ctx, agentKey, out, def.Deferred, bm25Score)
 	for i, t := range out {
 		out[i] = guardPanic(t)
 	}
