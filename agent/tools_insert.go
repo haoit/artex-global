@@ -663,6 +663,9 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		t.ingestScanOutput(),
 		// ingest_bbot：直接摄取 bbot 输出文件（JSONL output.json），只读类型化字段。
 		t.ingestBbot(),
+		// 每任务测试账户（tools_creds #3）：注册账户后立刻 save_task_credential 记录，
+		// 认证测试前先 list_task_credentials 复用，避免重复注册/遗忘。
+		t.saveTaskCredential(), t.listTaskCredentials(),
 		// 以下工具仍【不给】worker，只留给 planner/main（读上下文、跨 work 复盘是规划职责，
 		// worker 只做单条意图的执行与写回）：list_facts / list_companies / list_worker_traces。
 	}

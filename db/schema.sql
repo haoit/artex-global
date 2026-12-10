@@ -1384,3 +1384,23 @@ CREATE INDEX IF NOT EXISTS idx_notification_deliveries_batch
     ON notification_deliveries(batch_id) WHERE batch_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_notification_deliveries_channel
     ON notification_deliveries(channel_id, id DESC);
+
+-- 每任务测试账户（tools_creds #3）：用户在建任务时声明（source=user，如甲方提供的
+-- 别名账户），或 agent 自己注册后记录（source=agent）回填，避免会话上下文滚动后遗忘。
+-- 口令按原样存储（本分叉无 at-rest 加密子系统，api_key 列亦为明文）。
+-- (task_id, domain, username) 唯一：同账户重注册就地覆盖口令，不堆第二行。
+CREATE TABLE IF NOT EXISTS task_credentials (
+    id         BIGSERIAL PRIMARY KEY,
+    task_id    BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    domain     TEXT NOT NULL,
+    username   TEXT NOT NULL,
+    password   TEXT NOT NULL DEFAULT '',
+    source     TEXT NOT NULL DEFAULT 'user' CHECK (source IN ('user','agent')),
+    note       TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (task_id, domain, username)
+);
+DROP TRIGGER IF EXISTS trg_task_credentials_upd ON task_credentials;
+CREATE TRIGGER trg_task_credentials_upd BEFORE UPDATE ON task_credentials
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();

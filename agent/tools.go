@@ -560,6 +560,13 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			}
 		}
 	}
+	// 每任务测试账户（tools_creds #3）：本目标的测试账户——用户声明的（如甲方别名）
+	// 加早期运行记录的。每轮都带出，使认证测试复用已有账户而非重新注册，并让本轮注册的
+	// 账户被回写（见 save_task_credential）。
+	if creds := t.taskCredentialOverview(); creds != nil {
+		out["task_credentials"] = creds
+		out["task_credentials_note"] = "test accounts for this task; use the matching entry for authenticated testing instead of registering a new account; entries with an empty password mean you must register that account first (strong unique password) and record it via save_task_credential; ALWAYS record accounts you register via save_task_credential"
+	}
 	return out
 }
 
