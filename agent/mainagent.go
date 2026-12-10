@@ -18,8 +18,10 @@ import (
 // (→planner) or direct high-priority intents (→frontier). It does NOT run the
 // autonomous intent-generation loop (that is the planner's job).
 type MainAgent struct {
-	findingRecorder FindingRecorder
-	prov            llm.Provider
+	findingRecorder     FindingRecorder
+	trafficProofChecker func(ctx context.Context, trafficID string) (bool, error)
+	triage              TriageClient // advisory System-1 dedup client; nil = off
+	prov                llm.Provider
 	model           string
 	tx              *transcript.Store                      // raw LLM conversation persistence (nil = off)
 	window          int                                    // context window in tokens (for compaction)
@@ -112,6 +114,8 @@ func mainAgentSystem(goal, dataDir, workDir string) string {
 func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.AssetStore, ts *db.ExplorationStore, goal, message string, emit func(db.Activity), notify, resume func(), notifyGoal, notifyHint func([]string)) (string, error) {
 	tsx := NewToolSet(ts, "human")
 	tsx.SetFindingRecorder(m.findingRecorder)
+	tsx.SetTrafficProofChecker(m.trafficProofChecker)
+	tsx.SetTriageClient(m.triage) // advisory System-1 dedup; nil = off
 	if as != nil {
 		tsx.SetAssetStore(as, as.Companies())
 	}

@@ -289,6 +289,12 @@ func (s *ExplorationStore) UpdateGoalPayload(id int64, text, vulnclass string) e
 	return nil
 }
 
+// UpdateNodePayload updates a node's JSON payload and bumps content_version.
+func (s *ExplorationStore) UpdateNodePayload(id int64, raw json.RawMessage) error {
+	_, err := s.db.Exec(`UPDATE exploration_nodes SET payload=$1, content_version=content_version+1 WHERE id=$2 AND exploration_id=$3`, string(raw), id, s.expID)
+	return err
+}
+
 // DeleteGoal hard-deletes a goal node; scoped to kind='goal' so it can never drop
 // an intent/fact by id. The edges (spawns) and anchors reference it with ON DELETE
 // CASCADE, so they go with it; activity.node_id is ON DELETE SET NULL. Returns an

@@ -52,8 +52,10 @@ type WebSearchOpts struct {
 }
 
 type Worker struct {
-	findingRecorder FindingRecorder
-	prov            llm.Provider
+	findingRecorder     FindingRecorder
+	trafficProofChecker func(ctx context.Context, trafficID string) (bool, error)
+	triage              TriageClient // advisory System-1 dedup client; nil = off
+	prov                llm.Provider
 	model           string
 	workDir         string
 	proxyAddr       string
@@ -74,6 +76,9 @@ type Worker struct {
 	// injected into the worker system prompt. Read per run so the settings toggle
 	// takes effect without rebuilding the agent. nil = inject (default).
 	injectConstraints func() bool
+	// lessonsBlock is the raw RSI evidence block. Empty = off. Execute() frames
+	// it with frameLessonsBlock and appends it to the worker system prompt.
+	lessonsBlock string
 	// nonStreamingFn resolves whether this run uses the non-streaming (Complete)
 	// path. Read per run so a profile/task toggle takes effect without rebuilding
 	// the agent. nil = streaming (default).
@@ -117,6 +122,11 @@ func hasWorkerChatMessage(messages []llm.Message, requestID string) bool {
 func (w *Worker) SetNonStreaming(fn func() bool) { w.nonStreamingFn = fn }
 
 func (w *Worker) nonStreaming() bool { return w.nonStreamingFn != nil && w.nonStreamingFn() }
+
+// SetLessonsBlock sets the raw RSI evidence block. Empty disables it. Execute()
+// frames and appends it to the worker system prompt (code-owned, not editable
+// from the UI prompt).
+func (w *Worker) SetLessonsBlock(block string) { w.lessonsBlock = block }
 
 // SetNoaEnabled wires a resolver deciding whether runs use the experimental noa
 // context-compression mechanism. nil/unset = off (built-in compaction). Read per
@@ -361,6 +371,8 @@ func (w *Worker) ExecuteWithMessage(ctx context.Context, name string, taskID int
 func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, intent *db.Node, hooks harness.HookRunner, emit func(db.Activity), enr EnrichTrigger, notifyFinding func(int64, string), requestID, message string) (harness.TerminalReason, WriteCounts, error) {
 	tsx := NewToolSet(ts, name)
 	tsx.SetFindingRecorder(w.findingRecorder)
+	tsx.SetTrafficProofChecker(w.trafficProofChecker)
+	tsx.SetTriageClient(w.triage) // advisory System-1 dedup; nil = off
 	tsx.SetTaskID(taskID)
 	coverageEnabled := as == nil || as.CoverageEnabled(taskID)
 	tsx.SetCoverageEnabled(coverageEnabled)
@@ -373,7 +385,10 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// base = built-in worker tools ∪ host tools (traffic) ∪ default tools (incl. Bash);
 	// then augment with the agent's visible skills/MCP. During the SDK settlement
 	// phase, Bash is hidden via Settlement.DisabledTools (no local gating needed).
-	base := append(tsx.WorkerTools(), w.extraTools...)
+	// DropUnconfiguredGhidraTools removes the 7 ghidra_* tools when ARTEX_GHIDRA_URL
+	// is unset, so workers don't carry unusable schemas; WorkerTools() still lists
+	// them for toolcatalog seeding.
+	base := append(tsx.DropUnconfiguredGhidraTools(tsx.WorkerTools()), w.extraTools...)
 	// worker 刻意不给 MultiEdit/Glob/Grep：文件精改用 Edit、检索走 Bash(grep/find)，
 	// 收敛工具面、减少低价值调用。其余 SDK 默认工具(Read/Write/Edit/LS/Bash/Sleep)照常。
 	base = append(base, defaultToolsExcept("MultiEdit", "Glob", "Grep")...)
@@ -393,6 +408,14 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// inherit a parent run's background into the action reviewer.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
 	overview := renderWorkerGraphOverview(tsx.graphOverviewData())
+	// intent_references：本次意图显式链接的证据/检查点节点，独立于全局图窗口拉取；空串守卫。
+	if refs := tsx.renderIntentReferences(ctx, intent.ID); refs != "" {
+		overview += refs
+	}
+	// task_brief：紧凑协调态势快照，折入启动 user 消息的全局态势 overview（与 graph overview 同处注入，可降级、容忍 stale）。
+	if brief := renderWorkerTaskBrief(tsx.taskBriefData(ctx)); brief != "" {
+		overview += brief
+	}
 	sysBody := workerSystem(w.proxyAddr, w.proxyCACert, w.workDir, runDir)
 	if w.wantConstraints() {
 		sysBody += constraintBlock(ts) // 操作约束(若有)注入系统提示,worker 执行时严格遵守
@@ -418,6 +441,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		}
 	}
 	sysBody += "\n\n开始执行上面这条意图：只做它、只产生事实、assets、finding、做完即停。"
+	// RSI 历史任务经验（inject 模式下由 server 注入）：追加在渲染后的 prompt 之后，
+	// 代码所有、不可被 UI 改词删除。空块关闭。
+	sysBody += frameLessonsBlock(w.lessonsBlock)
 	system, boundary := deferredSystem(sysBody, def)
 	// 任务级 deadline(经 ctx 注入)夹逼本 run 的墙钟预算 + 决定收尾词(见 taskclock.go)。
 	tc := taskClockFrom(ctx)

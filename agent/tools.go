@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 
@@ -52,9 +53,19 @@ func compactIntents(ns []*db.Node, parentsOf, yieldsOf map[int64][]int64) []map[
 // One ToolSet is created per planner/worker run; per-run signals live here.
 type ToolSet struct {
 	findingRecorder FindingRecorder
-	as              *db.AssetStore   // asset store (optional; nil = asset tools not available)
-	cs              *db.CompanyStore // company store (optional)
-	ts              *db.ExplorationStore
+	// trafficProofChecker verifies that a bound snapshot's source_traffic_id
+	// exists in the live capture store during prove_goal. Wired from the host
+	// through Worker/Planner/MainAgent; nil or any error fails closed. Only
+	// consulted when the opt-in traffic-capture gate is ON.
+	trafficProofChecker func(ctx context.Context, trafficID string) (bool, error)
+	// triage, if set, is the advisory System-1 dedup client consulted in addFinding
+	// after the deterministic fingerprint miss. nil (the default) = no triage: every
+	// failure path falls through to normal registration, so report_finding behaves
+	// exactly as it did before this field existed.
+	triage              TriageClient
+	as                  *db.AssetStore   // asset store (optional; nil = asset tools not available)
+	cs                  *db.CompanyStore // company store (optional)
+	ts                  *db.ExplorationStore
 	worker          string
 	taskID          int64 // PG tasks.id; 0 when unknown (tests / orchestrator cross-task reads)
 	// coverageDisabled mirrors tasks.coverage_enabled=false. Stored inverted so the
@@ -107,11 +118,23 @@ type ToolSet struct {
 	// the planner having to spot it folded into the graph overview. Wired for the main
 	// agent + cross-task orchestration; nil elsewhere → falls back to the bare notify.
 	notifyHint func(texts []string)
+	// planningOutcome, if set, receives the wait a planner round declares via
+	// report_planning_wait so the engine's round-outcome recorder can validate and
+	// persist it. nil = no engine recorder wired (the tool still validates/reports
+	// the wait); the automatic failure→needs_attention transition is not active.
+	planningOutcome *planningOutcome
 }
 
 // SetNotifyGoal wires the goal-add trigger callback (see ToolSet.notifyGoal). Set only
 // by the main-agent chat, so runtime-added goals are announced to the planner by name.
 func (t *ToolSet) SetNotifyGoal(fn func([]string)) { t.notifyGoal = fn }
+
+// SetTrafficProofChecker wires a live capture-store verifier used by prove_goal
+// when checking a finding's bound traffic_ref under the opt-in traffic-capture
+// gate. Returning an error fails closed. A nil checker leaves the gate off.
+func (t *ToolSet) SetTrafficProofChecker(fn func(ctx context.Context, trafficID string) (bool, error)) {
+	t.trafficProofChecker = fn
+}
 
 // SetNotifyHint wires the hint-add trigger callback (see ToolSet.notifyHint). Set by
 // the main-agent chat and cross-task orchestration, so a runtime-added hint fires a
@@ -186,7 +209,7 @@ func (t *ToolSet) CoverageDisabled() bool { return t.coverageDisabled }
 // (the filter basis for asset queries), not merely a coverage denominator, so the
 // agents that own范围定义 keep it either way — in lockstep with insertAssets'
 // auto-scope hook, which also runs regardless of the switch.
-var coverageOnlyTools = map[string]bool{"list_untested_assets": true}
+var coverageOnlyTools = map[string]bool{"list_untested_assets": true, "record_coverage": true}
 
 // DropCoverageTools returns tools with the coverage-only ones removed when this
 // task has the feature disabled; otherwise it returns tools unchanged.
@@ -512,6 +535,17 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	if description, goal, err := t.ts.Root(); err == nil {
 		out["task"] = map[string]any{"description": description, "goal": goal}
 	}
+	// hypothesis ledger: open/closed planner hypotheses tracked as KindFact
+	// (subtype=hypothesis). Closed ones carry close_reason so the agent avoids
+	// re-opening settled directions without new evidence.
+	if openHyp, closedHyp := t.hypothesisOverview(); len(openHyp) > 0 || len(closedHyp) > 0 {
+		if len(openHyp) > 0 {
+			out["open_hypotheses"] = openHyp
+		}
+		if len(closedHyp) > 0 {
+			out["closed_hypotheses"] = closedHyp
+		}
+	}
 	// Direct source tasks are a live, read-only blackboard view. Keep their
 	// summaries in a separate field so their intents never enter this task's
 	// frontier or get mistaken for locally claimable work.
@@ -548,6 +582,17 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			}
 		}
 	}
+	// 每任务测试账户（tools_creds #3）：本目标的测试账户——用户声明的（如甲方别名）
+	// 加早期运行记录的。每轮都带出，使认证测试复用已有账户而非重新注册，并让本轮注册的
+	// 账户被回写（见 save_task_credential）。
+	if creds := t.taskCredentialOverview(); creds != nil {
+		out["task_credentials"] = creds
+		out["task_credentials_note"] = "test accounts for this task; use the matching entry for authenticated testing instead of registering a new account; entries with an empty password mean you must register that account first (strong unique password) and record it via save_task_credential; ALWAYS record accounts you register via save_task_credential"
+	}
+	// planner focus: full goal counts (open-first) + older incomplete checkpoints /
+	// evidenced blocker candidates across the whole graph, beyond recent windows and
+	// cold digests, so an empty recent window is never mistaken for completion.
+	t.planningFocusOverview(context.Background(), out)
 	return out
 }
 
@@ -1019,10 +1064,13 @@ func (t *ToolSet) nodeDetail() actool.CoreTool {
 
 // intentItem 是 add_intent 批量/单条的一条探索方向。
 type intentItem struct {
-	Summary   string            `json:"summary"`
-	AssetIDs  []json.RawMessage `json:"asset_ids"`
-	ParentIDs []json.RawMessage `json:"parent_ids"`
-	Priority  int               `json:"priority"`
+	Summary      string            `json:"summary"`
+	AssetIDs     []json.RawMessage `json:"asset_ids"`
+	ParentIDs    []json.RawMessage `json:"parent_ids"`
+	Priority     int               `json:"priority"`
+	HypothesisID json.RawMessage   `json:"hypothesis_id"`
+	NewEvidence  string            `json:"new_evidence"`
+	ReopenReason string            `json:"reopen_reason"`
 }
 
 // addOneIntent 创建一条意图节点并连上游血缘，返回 id。
@@ -1032,6 +1080,10 @@ type intentItem struct {
 func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if strings.TrimSpace(it.Summary) == "" {
 		return 0, fmt.Errorf("summary 不能为空")
+	}
+	// 闭合假设守卫：拒绝已关闭假设的变体意图，除非同时提供 new_evidence 和 reopen_reason。
+	if err := t.checkClosedHypothesis(it); err != nil {
+		return 0, err
 	}
 	// 先校验锚点（建节点前，避免坏锚点留下孤儿意图）。
 	parents := pidList(it.ParentIDs)
@@ -1161,7 +1213,7 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			"evidence_id": idp("证明它的发现/事实节点 id"),
 			"reason":      str("为什么这个证据满足该目标"),
 		}, "goal_id", "evidence_id"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				GoalID     json.RawMessage `json:"goal_id"`
 				EvidenceID json.RawMessage `json:"evidence_id"`
@@ -1179,6 +1231,30 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			evidenceNode, err := t.ts.GetNodeWithSources(ev)
 			if err != nil || evidenceNode == nil || (evidenceNode.Kind != db.KindFact && evidenceNode.Kind != db.KindFinding) {
 				return actool.Errorf("evidence_id 必须是本任务或直接关联任务的事实/漏洞节点"), nil
+			}
+			// Opt-in traffic-proof gate (default OFF). When the traffic-capture gate is
+			// ON and a proof checker is wired, a finding closes a goal only when
+			// server-side verification confirms at least one bound traffic_ref whose host
+			// matches the finding's asset AND whose source_traffic_id exists in the live
+			// capture store. When the gate is OFF (nil hook, hook returns false, or no
+			// checker is wired) this block is skipped entirely and prove_goal behaves
+			// exactly as before. Lookup errors fail closed; the finding stays recorded and
+			// visible but is marked verification=unverified.
+			if f := TrafficCaptureEnabled(); f != nil && f() && t.trafficProofChecker != nil && evidenceNode.Kind == db.KindFinding {
+				check, err := t.ts.VerifyFindingProofForNode(ctx, evidenceNode.ID, t.trafficProofChecker)
+				if err != nil {
+					return actool.Errorf(fmt.Sprintf("prove_goal refused (fail-closed): finding evidence %d proof verification unavailable (%v). Goal %d stays open.", ev, err, goal)), nil
+				}
+				if check == nil || !check.Proven {
+					reason := "finding has no verified captured-traffic evidence"
+					if check != nil && check.Reason != "" {
+						reason = check.Reason
+					}
+					if check != nil && check.FindingID > 0 {
+						_ = t.ts.SetFindingVerification(check.FindingID, db.VerificationUnverified, 0, reason)
+					}
+					return actool.Errorf(fmt.Sprintf("prove_goal refused: finding %d cannot close goal %d without captured-traffic evidence (%s). The finding remains recorded and visible but is marked unverified; bind at least one verified traffic_ref matching the finding's asset via bind_finding_traffic, or prove a non-HTTP goal with an observed tool_output fact. Goal %d stays open.", ev, goal, reason, goal)), nil
+				}
 			}
 			_ = t.ts.Link(ev, db.RelProves, goal)
 			_ = t.ts.SetNodeState(goal, "met")
@@ -1221,6 +1297,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		"vulnclass": str("漏洞类别"), "name": str("漏洞名称"), "severity": str("critical|high|medium|low"), "summary": str("发现摘要"),
 		"intent_id": idp("当前任务的意图 id"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "受影响资产 id"},
 		"evidence":         str("证据/PoC 文本"),
+		"force_register":   map[string]any{"type": "boolean", "description": "可选：跳过确定性指纹去重，强制登记。仅当去重误判、确为不同缺陷（不同端点/参数/根因）时设 true。"},
 		"evidence_hint_id": idp("可选：本任务中对应此漏洞的提示节点 ID，自动携带其结构化 traffic_refs；不能引用继承提示或其他漏洞的提示"),
 		"traffic_refs": map[string]any{"type": "array", "description": "可选；HTTP/HTTPS 漏洞先检索并逐条核实请求/响应确实支持漏洞结论，再按复现顺序填写真实 ID。TCP 等非 HTTP 漏洞、未采集或找不到确切记录时省略或传 []，不阻止上报；可在 evidence 说明原因并提供其他可验证证据。不要猜测 ID、按域名/时间推定关联或仅为补包重复探测。用途 baseline 正常对照 / proof 漏洞证明 / verification 补充验证 / supporting 辅助证据。",
 			"items": obj(map[string]any{"traffic_id": str("traffic_search 返回的真实流量 ID"), "role": map[string]any{"type": "string", "enum": []string{"baseline", "proof", "verification", "supporting"}}, "note": str("该流量如何支持漏洞结论")}, "traffic_id")},
@@ -1231,6 +1308,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			AssetIDs                                     []json.RawMessage `json:"asset_ids"`
 			TrafficRefs                                  []db.TrafficRef   `json:"traffic_refs"`
 			EvidenceHintID                               json.RawMessage   `json:"evidence_hint_id"`
+			ForceRegister                                bool              `json:"force_register"`
 		}
 		if err := json.Unmarshal(in, &a); err != nil {
 			return actool.Errorf(err.Error()), nil
@@ -1254,6 +1332,54 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			return actool.Errorf(err.Error()), nil
 		}
 		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs)}
+		// Deterministic fingerprint dedup (#473): an exact (vuln class, assets, endpoint)
+		// match against an already registered active finding — in this task, its related
+		// tasks, and tasks sharing the same assets — is not registered a second time; the
+		// caller is told which finding to extend. force_register is the escape hatch for a
+		// wrong suppression (a genuinely distinct defect). Every failure path falls through
+		// to normal registration below.
+		if a.ForceRegister {
+			slog.Info("[dedup] override: force_register set, registering without fingerprint check", "candidate", a.Name)
+		} else if dup, ok := t.fingerprintDuplicate(input); ok {
+			res := map[string]any{
+				"duplicate_of_finding_id":      dup.FindingID,
+				"duplicate_of_finding_node_id": dup.NodeID,
+				"dedup_source":                 "fingerprint",
+				"fingerprint":                  dup.Fingerprint,
+				"evidence_status":              "duplicate_not_registered",
+				"note": fmt.Sprintf("确定性指纹 (%s) 命中已登记漏洞 finding_id %d（探索节点 %d），未重复登记。"+
+					"要为该漏洞补充证据，调用 update_finding_report 传 finding_id=%d（寻址节点 id，非 findings 表 id）。"+
+					"若确为不同缺陷（不同端点/参数/根因），用 force_register=true 再次调用 report_finding。",
+					dup.Fingerprint, dup.FindingID, dup.NodeID, dup.NodeID),
+			}
+			raw, _ := json.Marshal(res)
+			return actool.Text(fmt.Sprintf("finding matched existing finding_id %d (node %d, fingerprint %s) — not registered again\n%s", dup.FindingID, dup.NodeID, dup.Fingerprint, raw)), nil
+		}
+		// Advisory System-1 dedup (#473, opt-in): an ADDITIONAL layer after the
+		// deterministic fingerprint miss, not a replacement. A decision model answers
+		// "is this the same defect as an already-registered one?" cheaply; a confident
+		// duplicate suppresses registration and tells the caller which finding to extend.
+		// GATED + fail-open: t.triage == nil (no profile configured), no existing
+		// findings, transport error, or low confidence all fall through to normal
+		// registration below — so with triage off, report_finding is unchanged.
+		// force_register skips it, matching the fingerprint escape hatch.
+		if !a.ForceRegister {
+			if ans, ok := t.triageDuplicate(ctx, input); ok && triageDuplicateHit(ans) {
+				res := map[string]any{
+					"duplicate_of_finding_id":      ans.DuplicateOf,
+					"duplicate_of_finding_node_id": ans.DuplicateOfNode,
+					"dedup_source":                 "triage",
+					"confidence":                   ans.Confidence,
+					"evidence_status":              "duplicate_not_registered",
+					"note": fmt.Sprintf("System-1 去重判定命中已登记漏洞 finding_id %d（探索节点 %d，置信度 %.2f），未重复登记。"+
+						"要为该漏洞补充证据，调用 update_finding_report 传 finding_id=%d（寻址节点 id，非 findings 表 id）。"+
+						"若确为不同缺陷（不同端点/参数/根因），用 force_register=true 再次调用 report_finding。",
+						ans.DuplicateOf, ans.DuplicateOfNode, ans.Confidence, ans.DuplicateOfNode),
+				}
+				raw, _ := json.Marshal(res)
+				return actool.Text(fmt.Sprintf("finding matched existing finding_id %d (node %d, triage conf %.2f) — not registered again\n%s", ans.DuplicateOf, ans.DuplicateOfNode, ans.Confidence, raw)), nil
+			}
+		}
 		var recorded *db.RecordedFinding
 		if t.findingRecorder != nil {
 			recorded, err = t.findingRecorder.Record(ctx, input, refs)
@@ -2035,7 +2161,7 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(),
 		// cold-digest §6.1: restore folded cold nodes (digest body → members → detail).
 		t.expandDigest(),
-		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listGoals(), t.addIntent(), t.proveGoal(), t.goalMet(),
+		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listGoals(), t.addIntent(), t.reportPlanningWait(), t.listPlanningContinuations(), t.proveGoal(), t.goalMet(),
 		t.killWorkTool(), t.steerWorkTool(),
 		// report_finding：规划态势研判时若自身已确证漏洞，可直接登记（与 worker 同工具）。
 		t.addFinding(),
@@ -2050,5 +2176,7 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.addTaskScope(),
 		// list_untested_assets：按需查本任务范围内未测资产(类型+分页)，自行决定补测。
 		t.listUntestedAssets(),
+		// knowledge_lookup：只读安全知识库查询（ATT&CK/WSTG/CWE），规划时选技术/测试用。
+		t.knowledgeLookup(),
 	}
 }

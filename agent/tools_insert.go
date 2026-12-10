@@ -643,9 +643,17 @@ func splitLines(s string) []string {
 // WorkerTools returns the tool set for a work agent.
 func (t *ToolSet) WorkerTools() []actool.CoreTool {
 	return []actool.CoreTool{
+		// get_intent_context：读本次意图显式链接的源事实/检查点，独立于全局图窗口翻页。
+		t.getIntentContext(),
 		// list_findings 保留：报漏洞前先查本任务已确认漏洞，避免重复上报同一漏洞。
 		t.listFindings(),
 		t.addFinding(), t.recordFact(),
+		// record_coverage：覆盖度账本（coverage-only；coverage_enabled=false 时由 DropCoverageTools 剔除）。
+		t.recordCoverage(),
+		// upsert_hypothesis：结构化假设跟踪（KindFact + subtype=hypothesis），闭合假设阻止重复下发。
+		t.upsertHypothesis(),
+		// task_brief：紧凑的协调态势快照（目标/意图/假设/最新事实与发现），替代翻阅同侪 work 轨迹。
+		t.taskBriefTool(),
 		// asset management (handlers guard nil store internally)。
 		// add_company_scope 不给 worker：定义企业资产范围属规划/主控/Auto 的职责，worker 只执行探索。
 		t.insertAssets(), t.listAssets(),
@@ -655,6 +663,18 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		t.searchAllWorkerTraces(), t.getWorkerTrace(),
 		// node_detail：worker 拿到 intent_id/节点 id 后可查该节点完整详情（配合上面的回看）。
 		t.nodeDetail(),
+		// knowledge_lookup：只读安全知识库查询（ATT&CK/WSTG/CWE），执行时选技术/引用 id 用。
+		t.knowledgeLookup(),
+		// ingest_scan_output：直接摄取扫描器输出文件（nmap/nuclei/httpx/ffuf），不读原始输出。
+		t.ingestScanOutput(),
+		// ingest_bbot：直接摄取 bbot 输出文件（JSONL output.json），只读类型化字段。
+		t.ingestBbot(),
+		// 每任务测试账户（tools_creds #3）：注册账户后立刻 save_task_credential 记录，
+		// 认证测试前先 list_task_credentials 复用，避免重复注册/遗忘。
+		t.saveTaskCredential(), t.listTaskCredentials(),
+		// ghidra 静态分析侧车（可选，ARTEX_GHIDRA_URL 启用）。未配置时在 worker 组装处
+		// 由 DropUnconfiguredGhidraTools 剔除；此处始终登记以供工具目录(toolcatalog)播种。
+		t.ghidraStatus(), t.ghidraAnalyze(), t.ghidraJob(), t.ghidraFunctions(), t.ghidraDecompile(), t.ghidraStrings(), t.ghidraAttackSurface(),
 		// 以下工具仍【不给】worker，只留给 planner/main（读上下文、跨 work 复盘是规划职责，
 		// worker 只做单条意图的执行与写回）：list_facts / list_companies / list_worker_traces。
 	}
@@ -678,6 +698,8 @@ func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 		t.addTaskScope(),
 		// list_untested_assets：按需查本任务范围内未测资产(类型+分页)，自行决定补测。
 		t.listUntestedAssets(),
+		// knowledge_lookup：只读安全知识库查询（ATT&CK/WSTG/CWE）。
+		t.knowledgeLookup(),
 	}
 }
 

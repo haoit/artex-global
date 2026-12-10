@@ -39,6 +39,10 @@ MD_LINK = re.compile(r"(?<!\!)\[[^\]]*\]\(([^)\s]+)")
 MD_IMAGE = re.compile(r"!\[[^\]]*\]\(([^)\s]+)")
 # <img ... src="path" ...> HTML 이미지.
 HTML_IMAGE = re.compile(r"<img[^>]*\bsrc=[\"']([^\"']+)[\"']", re.IGNORECASE)
+# 인라인 코드 스팬(`...`). CommonMark 상 코드 스팬 안에는 링크가 없다. 펜스 블록만
+# 건너뛰면 한 줄짜리 공격 페이로드·정규식 예시(백틱 안의 `[x](y)`·`<img src=...>`)가
+# 가짜 깨진 링크로 잡히므로, 매칭 전에 코드 스팬을 공백으로 지운다.
+INLINE_CODE = re.compile(r"`+[^`\n]*`+")
 
 # 네트워크·비파일 스킴. 앵커(`#`)는 같은 문서 참조이므로 여기 넣지 않는다.
 EXTERNAL_PREFIXES = ("http://", "https://", "mailto:", "tel:", "data:")
@@ -142,6 +146,7 @@ def main() -> int:
                 continue
             if in_fence:
                 continue
+            line = INLINE_CODE.sub(" ", line)
             for pattern in (MD_LINK, MD_IMAGE, HTML_IMAGE):
                 for match in pattern.finditer(line):
                     target = match.group(1).strip()

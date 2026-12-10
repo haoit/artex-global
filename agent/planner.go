@@ -21,8 +21,10 @@ import (
 // assets, judges whether the task goal is met, and emits 0..N exploration intents
 // into the frontier. It is the sole intent generator.
 type Planner struct {
-	findingRecorder   FindingRecorder
-	prov              llm.Provider
+	findingRecorder     FindingRecorder
+	trafficProofChecker func(ctx context.Context, trafficID string) (bool, error)
+	triage              TriageClient // advisory System-1 dedup client; nil = off
+	prov                llm.Provider
 	model             string
 	tx                *transcript.Store                      // raw LLM conversation persistence (nil = off)
 	window            int                                    // context window in tokens (for compaction)
@@ -40,6 +42,10 @@ type Planner struct {
 	maxTokensFn       func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
 	compactor         *Compactor                             // cold-node compaction (§7); nil = disabled
 
+	// lessonsBlock is the raw RSI evidence block. Empty = off. Plan() frames it
+	// with frameLessonsBlock and appends it to the planning system prompt.
+	lessonsBlock string
+
 	// todos keeps ONE plan-scratchpad per task (keyed by exploration id) so the
 	// planner's multi-step plan survives across wake-ups — each Plan() is a fresh
 	// session, but the shared store lets it record a serial exploit chain once and
@@ -53,6 +59,10 @@ func NewPlanner(prov llm.Provider, model, workDir string, tx *transcript.Store, 
 }
 
 func (p *Planner) SetCompactionWindowResolver(fn func() int) { p.windowFn = fn }
+
+// SetLessonsBlock sets the raw RSI evidence block. Empty disables it. Plan()
+// frames and appends it to the system prompt (code-owned, not UI-editable).
+func (p *Planner) SetLessonsBlock(block string) { p.lessonsBlock = block }
 
 // SetCompactor wires the cold-node compactor (cold-digest §7). Called each
 // planner wake-up to advance the round counter, maintain cold stamps, and
@@ -360,6 +370,8 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	p.compactor.OnPlannerRound(ctx, ts)
 	tsx := NewToolSet(ts, "planner")
 	tsx.SetFindingRecorder(p.findingRecorder)
+	tsx.SetTrafficProofChecker(p.trafficProofChecker)
+	tsx.SetTriageClient(p.triage) // advisory System-1 dedup; nil = off
 	if as != nil {
 		tsx.SetAssetStore(as, as.Companies())
 	}
@@ -387,6 +399,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	if tc.Final {
 		situational += "\n\n【任务终局收尾（本轮特殊指令，覆盖上面的常规规划流程）】：" + resolveTaskTimeoutWrapup("planner")
 	}
+	// 覆盖度账本（coverage ledger）：常规轮给计数+Top gaps；终局轮(tc.Final)列剩余 gaps，
+	// 防止"无发现"被误读为已测干净。coverage 关闭或尚无记录时返回空串。
+	situational += tsx.coverageLedgerBlock(tc.Final)
 	// 本任务的工作目录 <workDir>/tasks/<taskID>，先建好。
 	taskDir := ensureRunDir(p.workDir, taskID, 0)
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
@@ -395,6 +410,11 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		sysBody += constraintBlock(ts) // 操作约束(若有)注入系统提示,框定探索边界
 	}
 	system, boundary := deferredSystem(sysBody, def)
+	// RSI 历史任务经验（inject 模式下由 server 注入）：追加在渲染后的 prompt 之后，
+	// 代码所有、不可被 UI 改词删除。空块关闭。
+	if lessons := frameLessonsBlock(p.lessonsBlock); lessons != "" {
+		system = append(system, strings.TrimPrefix(lessons, "\n\n"))
+	}
 	// planner 无自身墙钟预算;有 deadline 时把 MaxDuration 夹逼到剩余,让在跑的规划轮在
 	// 任务到点时进收尾(因超时→任务超时词,因步数→per-run 词)。
 	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, 0)
