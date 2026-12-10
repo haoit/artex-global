@@ -597,6 +597,20 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	if bundle := s.taskAgents[t.ID]; bundle != nil {
 		return bundle
 	}
+	// DB-backed traffic-proof checker for prove_goal's opt-in traffic-proof gate:
+	// reports whether a bound snapshot's agent-facing id (source_traffic_id) was
+	// actually captured. Only consulted when the traffic-capture gate is ON
+	// (ARTEX_FINDING_PROOF, read at startup); otherwise prove_goal never calls it.
+	// Fails closed on any error.
+	pg := s.m.pg
+	trafficProofChecker := func(ctx context.Context, trafficID string) (bool, error) {
+		if pg == nil {
+			return false, fmt.Errorf("traffic capture store unavailable")
+		}
+		var ok bool
+		err := pg.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM traffic_evidence_snapshots WHERE source_traffic_id=$1)`, trafficID).Scan(&ok)
+		return ok, err
+	}
 	goalRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "goals"}
 	plannerRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "planner"}
 	workerRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "worker"}
@@ -605,6 +619,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	window := workerRuntime.CompactionWindow()
 	wk := agent.NewWorker(workerRuntime, "task-router", s.m.dir, tx, window, s.agentMaxTurns("worker"))
 	wk.SetFindingRecorder(s.evidenceStore())
+	wk.SetTrafficProofChecker(trafficProofChecker)
 	wk.SetCompactionWindowResolver(workerRuntime.CompactionWindow)
 	wk.SetNonStreaming(workerRuntime.nonStreaming) // 按任务当前激活 profile 的流式开关(每轮读)
 	wk.SetMaxTokens(workerRuntime.maxTokens)       // 同上,输出上限也跟随当前激活 profile
@@ -615,6 +630,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	wk.SetConstraintInject(s.constraintInjectWorker) // 操作约束注入 worker(可配置,默认开)
 	pl := agent.NewPlanner(plannerRuntime, "task-router", s.m.dir, tx, plannerRuntime.CompactionWindow(), s.agentMaxTurns("planner"))
 	pl.SetFindingRecorder(s.evidenceStore())
+	pl.SetTrafficProofChecker(trafficProofChecker)
 	pl.SetCompactionWindowResolver(plannerRuntime.CompactionWindow)
 	pl.SetNonStreaming(plannerRuntime.nonStreaming)
 	pl.SetMaxTokens(plannerRuntime.maxTokens)
@@ -639,6 +655,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	s.wireTaskLessons(t, wk, pl)
 	main := agent.NewMainAgent(mainRuntime, "task-router", s.m.dir, tx, mainRuntime.CompactionWindow(), s.agentMaxTurns("mainagent"))
 	main.SetFindingRecorder(s.evidenceStore())
+	main.SetTrafficProofChecker(trafficProofChecker)
 	main.SetCompactionWindowResolver(mainRuntime.CompactionWindow)
 	main.SetNonStreaming(mainRuntime.nonStreaming)
 	main.SetMaxTokens(mainRuntime.maxTokens)

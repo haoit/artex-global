@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"log"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -211,6 +212,19 @@ func seedPrompts(pg *db.DB) {
 // and缺省入参 get injected. MCP/skill/host tools have no row and pass through.
 func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 	agent.FindingTrafficBindingEnabled = func() bool { return pg.GetBool(settingAgentTrafficBinding, false) }
+	// Opt-in traffic-proof finding verification (default OFF). Set ARTEX_FINDING_PROOF
+	// to 1/true/on/yes to turn ON the traffic-capture gate: prove_goal then blocks a
+	// goal whose finding evidence has no verified captured-traffic binding and marks
+	// that finding verification=unverified. When unset, no hook is installed, so
+	// TrafficCaptureEnabled() returns nil and prove_goal behaves exactly as before.
+	// Enabling it also forces the finding traffic-binding gate ON so findings carry
+	// bindable traffic refs for the proof check to verify.
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_FINDING_PROOF"))) {
+	case "1", "true", "on", "yes":
+		agent.SetTrafficCaptureEnabled(func() bool { return true })
+		agent.SetFindingTrafficBindingEnabled(func() bool { return true })
+		log.Printf("[tools] ARTEX_FINDING_PROOF on: prove_goal traffic-proof finding verification enabled")
+	}
 	// Seed the built-in domain tools (first-insert only; DO NOTHING preserves edits).
 	// No startup prune: rows we didn't seed are left alone so future user-defined
 	// custom tools (system=false, added via the UI) survive restarts.

@@ -53,9 +53,14 @@ func compactIntents(ns []*db.Node, parentsOf, yieldsOf map[int64][]int64) []map[
 // One ToolSet is created per planner/worker run; per-run signals live here.
 type ToolSet struct {
 	findingRecorder FindingRecorder
-	as              *db.AssetStore   // asset store (optional; nil = asset tools not available)
-	cs              *db.CompanyStore // company store (optional)
-	ts              *db.ExplorationStore
+	// trafficProofChecker verifies that a bound snapshot's source_traffic_id
+	// exists in the live capture store during prove_goal. Wired from the host
+	// through Worker/Planner/MainAgent; nil or any error fails closed. Only
+	// consulted when the opt-in traffic-capture gate is ON.
+	trafficProofChecker func(ctx context.Context, trafficID string) (bool, error)
+	as                  *db.AssetStore   // asset store (optional; nil = asset tools not available)
+	cs                  *db.CompanyStore // company store (optional)
+	ts                  *db.ExplorationStore
 	worker          string
 	taskID          int64 // PG tasks.id; 0 when unknown (tests / orchestrator cross-task reads)
 	// coverageDisabled mirrors tasks.coverage_enabled=false. Stored inverted so the
@@ -118,6 +123,13 @@ type ToolSet struct {
 // SetNotifyGoal wires the goal-add trigger callback (see ToolSet.notifyGoal). Set only
 // by the main-agent chat, so runtime-added goals are announced to the planner by name.
 func (t *ToolSet) SetNotifyGoal(fn func([]string)) { t.notifyGoal = fn }
+
+// SetTrafficProofChecker wires a live capture-store verifier used by prove_goal
+// when checking a finding's bound traffic_ref under the opt-in traffic-capture
+// gate. Returning an error fails closed. A nil checker leaves the gate off.
+func (t *ToolSet) SetTrafficProofChecker(fn func(ctx context.Context, trafficID string) (bool, error)) {
+	t.trafficProofChecker = fn
+}
 
 // SetNotifyHint wires the hint-add trigger callback (see ToolSet.notifyHint). Set by
 // the main-agent chat and cross-task orchestration, so a runtime-added hint fires a
@@ -1196,7 +1208,7 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			"evidence_id": idp("证明它的发现/事实节点 id"),
 			"reason":      str("为什么这个证据满足该目标"),
 		}, "goal_id", "evidence_id"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				GoalID     json.RawMessage `json:"goal_id"`
 				EvidenceID json.RawMessage `json:"evidence_id"`
@@ -1214,6 +1226,30 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			evidenceNode, err := t.ts.GetNodeWithSources(ev)
 			if err != nil || evidenceNode == nil || (evidenceNode.Kind != db.KindFact && evidenceNode.Kind != db.KindFinding) {
 				return actool.Errorf("evidence_id 必须是本任务或直接关联任务的事实/漏洞节点"), nil
+			}
+			// Opt-in traffic-proof gate (default OFF). When the traffic-capture gate is
+			// ON and a proof checker is wired, a finding closes a goal only when
+			// server-side verification confirms at least one bound traffic_ref whose host
+			// matches the finding's asset AND whose source_traffic_id exists in the live
+			// capture store. When the gate is OFF (nil hook, hook returns false, or no
+			// checker is wired) this block is skipped entirely and prove_goal behaves
+			// exactly as before. Lookup errors fail closed; the finding stays recorded and
+			// visible but is marked verification=unverified.
+			if f := TrafficCaptureEnabled(); f != nil && f() && t.trafficProofChecker != nil && evidenceNode.Kind == db.KindFinding {
+				check, err := t.ts.VerifyFindingProofForNode(ctx, evidenceNode.ID, t.trafficProofChecker)
+				if err != nil {
+					return actool.Errorf(fmt.Sprintf("prove_goal refused (fail-closed): finding evidence %d proof verification unavailable (%v). Goal %d stays open.", ev, err, goal)), nil
+				}
+				if check == nil || !check.Proven {
+					reason := "finding has no verified captured-traffic evidence"
+					if check != nil && check.Reason != "" {
+						reason = check.Reason
+					}
+					if check != nil && check.FindingID > 0 {
+						_ = t.ts.SetFindingVerification(check.FindingID, db.VerificationUnverified, 0, reason)
+					}
+					return actool.Errorf(fmt.Sprintf("prove_goal refused: finding %d cannot close goal %d without captured-traffic evidence (%s). The finding remains recorded and visible but is marked unverified; bind at least one verified traffic_ref matching the finding's asset via bind_finding_traffic, or prove a non-HTTP goal with an observed tool_output fact. Goal %d stays open.", ev, goal, reason, goal)), nil
+				}
 			}
 			_ = t.ts.Link(ev, db.RelProves, goal)
 			_ = t.ts.SetNodeState(goal, "met")
