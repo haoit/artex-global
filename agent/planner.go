@@ -40,6 +40,10 @@ type Planner struct {
 	maxTokensFn       func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
 	compactor         *Compactor                             // cold-node compaction (§7); nil = disabled
 
+	// lessonsBlock is the raw RSI evidence block. Empty = off. Plan() frames it
+	// with frameLessonsBlock and appends it to the planning system prompt.
+	lessonsBlock string
+
 	// todos keeps ONE plan-scratchpad per task (keyed by exploration id) so the
 	// planner's multi-step plan survives across wake-ups — each Plan() is a fresh
 	// session, but the shared store lets it record a serial exploit chain once and
@@ -53,6 +57,10 @@ func NewPlanner(prov llm.Provider, model, workDir string, tx *transcript.Store, 
 }
 
 func (p *Planner) SetCompactionWindowResolver(fn func() int) { p.windowFn = fn }
+
+// SetLessonsBlock sets the raw RSI evidence block. Empty disables it. Plan()
+// frames and appends it to the system prompt (code-owned, not UI-editable).
+func (p *Planner) SetLessonsBlock(block string) { p.lessonsBlock = block }
 
 // SetCompactor wires the cold-node compactor (cold-digest §7). Called each
 // planner wake-up to advance the round counter, maintain cold stamps, and
@@ -398,6 +406,11 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		sysBody += constraintBlock(ts) // 操作约束(若有)注入系统提示,框定探索边界
 	}
 	system, boundary := deferredSystem(sysBody, def)
+	// RSI 历史任务经验（inject 模式下由 server 注入）：追加在渲染后的 prompt 之后，
+	// 代码所有、不可被 UI 改词删除。空块关闭。
+	if lessons := frameLessonsBlock(p.lessonsBlock); lessons != "" {
+		system = append(system, strings.TrimPrefix(lessons, "\n\n"))
+	}
 	// planner 无自身墙钟预算;有 deadline 时把 MaxDuration 夹逼到剩余,让在跑的规划轮在
 	// 任务到点时进收尾(因超时→任务超时词,因步数→per-run 词)。
 	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, 0)

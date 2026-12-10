@@ -1454,3 +1454,55 @@ CREATE INDEX IF NOT EXISTS idx_coverage_ledger_history_task ON coverage_ledger_h
 -- non-terminal state (revive), so an earlier run's reason never marks a later one.
 -- Read back by db/coverage_ledger.go (CoverageLedger completeness).
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS end_reason TEXT NOT NULL DEFAULT '';
+
+-- =====================================================================
+-- RSI lesson library (db/lessons.go). Deterministic, evidence-gated
+-- lessons extracted from closed tasks. A lesson exists only when it has a
+-- cue, an action, and at least one evidence row; support is the number of
+-- distinct evidence sources, so re-running extraction is idempotent.
+-- Pattern from harness2 (Google Research, Apache-2.0, arXiv 2610.14224):
+-- no lesson without evidence.
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS rsi_lessons (
+    id          BIGSERIAL PRIMARY KEY,
+    dedupe_key  TEXT NOT NULL UNIQUE,
+    -- positive = a confirmed outcome worth reusing; negative = do not repeat;
+    -- caution = recheck before reporting (version or retest sensitive).
+    kind        TEXT NOT NULL CHECK (kind IN ('positive','negative','caution')),
+    cue         TEXT NOT NULL,
+    action      TEXT NOT NULL,
+    category_id BIGINT REFERENCES task_categories(id) ON DELETE SET NULL,
+    company_id  BIGINT REFERENCES companies(id) ON DELETE SET NULL,
+    status      TEXT NOT NULL DEFAULT 'candidate'
+                CHECK (status IN ('candidate','adopted','retired')),
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_rsi_lessons_scope ON rsi_lessons(company_id, category_id, status);
+CREATE INDEX IF NOT EXISTS idx_rsi_lessons_kind  ON rsi_lessons(kind, updated_at DESC);
+
+-- Live evidence is unique per (lesson, source) via uq_rsi_lesson_evidence_live,
+-- making repeated extraction idempotent without inflating support. Withdrawn
+-- rows keep withdrawn_at set for history; re-confirming inserts a new live row.
+CREATE TABLE IF NOT EXISTS rsi_lesson_evidence (
+    id           BIGSERIAL PRIMARY KEY,
+    lesson_id    BIGINT NOT NULL REFERENCES rsi_lessons(id) ON DELETE CASCADE,
+    source_kind  TEXT NOT NULL,
+    source_id    BIGINT NOT NULL,
+    detail       TEXT NOT NULL DEFAULT '',
+    withdrawn_at TIMESTAMPTZ
+);
+ALTER TABLE rsi_lesson_evidence ADD COLUMN IF NOT EXISTS withdrawn_at TIMESTAMPTZ;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_rsi_lesson_evidence_live
+    ON rsi_lesson_evidence(lesson_id, source_kind, source_id)
+    WHERE withdrawn_at IS NULL;
+
+-- What was shown to which task, and in which mode (shadow = logged but not
+-- injected; inject = appended to the planner/worker system prompt).
+CREATE TABLE IF NOT EXISTS rsi_lesson_usage (
+    lesson_id BIGINT NOT NULL REFERENCES rsi_lessons(id) ON DELETE CASCADE,
+    task_id   BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    mode      TEXT NOT NULL CHECK (mode IN ('shadow','inject')),
+    shown_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (lesson_id, task_id, mode)
+);

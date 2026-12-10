@@ -74,6 +74,9 @@ type Worker struct {
 	// injected into the worker system prompt. Read per run so the settings toggle
 	// takes effect without rebuilding the agent. nil = inject (default).
 	injectConstraints func() bool
+	// lessonsBlock is the raw RSI evidence block. Empty = off. Execute() frames
+	// it with frameLessonsBlock and appends it to the worker system prompt.
+	lessonsBlock string
 	// nonStreamingFn resolves whether this run uses the non-streaming (Complete)
 	// path. Read per run so a profile/task toggle takes effect without rebuilding
 	// the agent. nil = streaming (default).
@@ -117,6 +120,11 @@ func hasWorkerChatMessage(messages []llm.Message, requestID string) bool {
 func (w *Worker) SetNonStreaming(fn func() bool) { w.nonStreamingFn = fn }
 
 func (w *Worker) nonStreaming() bool { return w.nonStreamingFn != nil && w.nonStreamingFn() }
+
+// SetLessonsBlock sets the raw RSI evidence block. Empty disables it. Execute()
+// frames and appends it to the worker system prompt (code-owned, not editable
+// from the UI prompt).
+func (w *Worker) SetLessonsBlock(block string) { w.lessonsBlock = block }
 
 // SetNoaEnabled wires a resolver deciding whether runs use the experimental noa
 // context-compression mechanism. nil/unset = off (built-in compaction). Read per
@@ -421,6 +429,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		}
 	}
 	sysBody += "\n\n开始执行上面这条意图：只做它、只产生事实、assets、finding、做完即停。"
+	// RSI 历史任务经验（inject 模式下由 server 注入）：追加在渲染后的 prompt 之后，
+	// 代码所有、不可被 UI 改词删除。空块关闭。
+	sysBody += frameLessonsBlock(w.lessonsBlock)
 	system, boundary := deferredSystem(sysBody, def)
 	// 任务级 deadline(经 ctx 注入)夹逼本 run 的墙钟预算 + 决定收尾词(见 taskclock.go)。
 	tc := taskClockFrom(ctx)

@@ -633,6 +633,10 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	// cold-compaction loop). The agent/planner keep reasoning on via plannerRuntime.
 	compactionRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "planner", reasoningOff: true}
 	pl.SetCompactor(agent.NewCompactor(compactionRuntime, "task-router"))
+	// RSI shadow mode: select evidence-backed lessons for this task. Off by
+	// default; shadow logs what would be shown, inject appends the block to the
+	// planner/worker system prompt.
+	s.wireTaskLessons(t, wk, pl)
 	main := agent.NewMainAgent(mainRuntime, "task-router", s.m.dir, tx, mainRuntime.CompactionWindow(), s.agentMaxTurns("mainagent"))
 	main.SetFindingRecorder(s.evidenceStore())
 	main.SetCompactionWindowResolver(mainRuntime.CompactionWindow)
