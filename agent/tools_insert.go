@@ -666,6 +666,9 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		// 每任务测试账户（tools_creds #3）：注册账户后立刻 save_task_credential 记录，
 		// 认证测试前先 list_task_credentials 复用，避免重复注册/遗忘。
 		t.saveTaskCredential(), t.listTaskCredentials(),
+		// ghidra 静态分析侧车（可选，ARTEX_GHIDRA_URL 启用）。未配置时在 worker 组装处
+		// 由 DropUnconfiguredGhidraTools 剔除；此处始终登记以供工具目录(toolcatalog)播种。
+		t.ghidraStatus(), t.ghidraAnalyze(), t.ghidraJob(), t.ghidraFunctions(), t.ghidraDecompile(), t.ghidraStrings(), t.ghidraAttackSurface(),
 		// 以下工具仍【不给】worker，只留给 planner/main（读上下文、跨 work 复盘是规划职责，
 		// worker 只做单条意图的执行与写回）：list_facts / list_companies / list_worker_traces。
 	}
