@@ -108,6 +108,11 @@ type ToolSet struct {
 	// the planner having to spot it folded into the graph overview. Wired for the main
 	// agent + cross-task orchestration; nil elsewhere → falls back to the bare notify.
 	notifyHint func(texts []string)
+	// planningOutcome, if set, receives the wait a planner round declares via
+	// report_planning_wait so the engine's round-outcome recorder can validate and
+	// persist it. nil = no engine recorder wired (the tool still validates/reports
+	// the wait); the automatic failure→needs_attention transition is not active.
+	planningOutcome *planningOutcome
 }
 
 // SetNotifyGoal wires the goal-add trigger callback (see ToolSet.notifyGoal). Set only
@@ -567,6 +572,10 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		out["task_credentials"] = creds
 		out["task_credentials_note"] = "test accounts for this task; use the matching entry for authenticated testing instead of registering a new account; entries with an empty password mean you must register that account first (strong unique password) and record it via save_task_credential; ALWAYS record accounts you register via save_task_credential"
 	}
+	// planner focus: full goal counts (open-first) + older incomplete checkpoints /
+	// evidenced blocker candidates across the whole graph, beyond recent windows and
+	// cold digests, so an empty recent window is never mistaken for completion.
+	t.planningFocusOverview(context.Background(), out)
 	return out
 }
 
@@ -2086,7 +2095,7 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(),
 		// cold-digest §6.1: restore folded cold nodes (digest body → members → detail).
 		t.expandDigest(),
-		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listGoals(), t.addIntent(), t.proveGoal(), t.goalMet(),
+		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listGoals(), t.addIntent(), t.reportPlanningWait(), t.listPlanningContinuations(), t.proveGoal(), t.goalMet(),
 		t.killWorkTool(), t.steerWorkTool(),
 		// report_finding：规划态势研判时若自身已确证漏洞，可直接登记（与 worker 同工具）。
 		t.addFinding(),

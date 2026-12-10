@@ -1404,3 +1404,16 @@ CREATE TABLE IF NOT EXISTS task_credentials (
 DROP TRIGGER IF EXISTS trg_task_credentials_upd ON task_credentials;
 CREATE TRIGGER trg_task_credentials_upd BEFORE UPDATE ON task_credentials
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- planner_progress: per-exploration planner round-outcome / failure-breaker state.
+-- The planner records each round's outcome keyed by a fingerprint of its input;
+-- repeated failures on unchanged input move the task to needs_attention.
+CREATE TABLE IF NOT EXISTS planner_progress (
+    exploration_id BIGINT PRIMARY KEY REFERENCES explorations(id) ON DELETE CASCADE,
+    state TEXT NOT NULL CHECK(state IN ('active','waiting','stalled','needs_attention','retrying')),
+    reason TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    failures INTEGER NOT NULL DEFAULT 0,
+    next_check_at TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
