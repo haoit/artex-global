@@ -408,6 +408,10 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// inherit a parent run's background into the action reviewer.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
 	overview := renderWorkerGraphOverview(tsx.graphOverviewData())
+	// intent_references：本次意图显式链接的证据/检查点节点，独立于全局图窗口拉取；空串守卫。
+	if refs := tsx.renderIntentReferences(ctx, intent.ID); refs != "" {
+		overview += refs
+	}
 	// task_brief：紧凑协调态势快照，折入启动 user 消息的全局态势 overview（与 graph overview 同处注入，可降级、容忍 stale）。
 	if brief := renderWorkerTaskBrief(tsx.taskBriefData(ctx)); brief != "" {
 		overview += brief
