@@ -406,6 +406,10 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// inherit a parent run's background into the action reviewer.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
 	overview := renderWorkerGraphOverview(tsx.graphOverviewData())
+	// task_brief：紧凑协调态势快照，折入启动 user 消息的全局态势 overview（与 graph overview 同处注入，可降级、容忍 stale）。
+	if brief := renderWorkerTaskBrief(tsx.taskBriefData(ctx)); brief != "" {
+		overview += brief
+	}
 	sysBody := workerSystem(w.proxyAddr, w.proxyCACert, w.workDir, runDir)
 	if w.wantConstraints() {
 		sysBody += constraintBlock(ts) // 操作约束(若有)注入系统提示,worker 执行时严格遵守

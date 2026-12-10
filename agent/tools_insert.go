@@ -650,6 +650,8 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		t.recordCoverage(),
 		// upsert_hypothesis：结构化假设跟踪（KindFact + subtype=hypothesis），闭合假设阻止重复下发。
 		t.upsertHypothesis(),
+		// task_brief：紧凑的协调态势快照（目标/意图/假设/最新事实与发现），替代翻阅同侪 work 轨迹。
+		t.taskBriefTool(),
 		// asset management (handlers guard nil store internally)。
 		// add_company_scope 不给 worker：定义企业资产范围属规划/主控/Auto 的职责，worker 只执行探索。
 		t.insertAssets(), t.listAssets(),
