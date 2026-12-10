@@ -2050,5 +2050,7 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.addTaskScope(),
 		// list_untested_assets：按需查本任务范围内未测资产(类型+分页)，自行决定补测。
 		t.listUntestedAssets(),
+		// knowledge_lookup：只读安全知识库查询（ATT&CK/WSTG/CWE），规划时选技术/测试用。
+		t.knowledgeLookup(),
 	}
 }
