@@ -387,6 +387,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	if tc.Final {
 		situational += "\n\n【任务终局收尾（本轮特殊指令，覆盖上面的常规规划流程）】：" + resolveTaskTimeoutWrapup("planner")
 	}
+	// 覆盖度账本（coverage ledger）：常规轮给计数+Top gaps；终局轮(tc.Final)列剩余 gaps，
+	// 防止"无发现"被误读为已测干净。coverage 关闭或尚无记录时返回空串。
+	situational += tsx.coverageLedgerBlock(tc.Final)
 	// 本任务的工作目录 <workDir>/tasks/<taskID>，先建好。
 	taskDir := ensureRunDir(p.workDir, taskID, 0)
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})

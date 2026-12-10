@@ -15,6 +15,11 @@ const (
 // (payload.subtype) rather than an exploration observation.
 const FactSubtypeHypothesis = "hypothesis"
 
+// FactSubtypeDiscoveryCoverage tags kind=fact nodes storing a verified
+// discovery-quality artifact (agent/discovery_gate.go) that records a route space
+// as exhaustively enumerated.
+const FactSubtypeDiscoveryCoverage = "discovery_coverage"
+
 // Digest node states (kind='digest'). A digest is 'active' while it renders in
 // graph_overview; major compaction retires a merged-away segment to 'superseded'
 // (its covers edges repointed to the new digest) — cold-digest-spec §5.1.

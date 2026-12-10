@@ -646,6 +646,8 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		// list_findings 保留：报漏洞前先查本任务已确认漏洞，避免重复上报同一漏洞。
 		t.listFindings(),
 		t.addFinding(), t.recordFact(),
+		// record_coverage：覆盖度账本（coverage-only；coverage_enabled=false 时由 DropCoverageTools 剔除）。
+		t.recordCoverage(),
 		// upsert_hypothesis：结构化假设跟踪（KindFact + subtype=hypothesis），闭合假设阻止重复下发。
 		t.upsertHypothesis(),
 		// asset management (handlers guard nil store internally)。
