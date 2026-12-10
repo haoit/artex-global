@@ -11,6 +11,10 @@ const (
 	KindDigest  = "digest" // a compressed fold of cold intents/facts (cold-digest-spec §1); lossless — members kept, restorable by id
 )
 
+// FactSubtypeHypothesis marks a KindFact node that stores a planner hypothesis
+// (payload.subtype) rather than an exploration observation.
+const FactSubtypeHypothesis = "hypothesis"
+
 // Digest node states (kind='digest'). A digest is 'active' while it renders in
 // graph_overview; major compaction retires a merged-away segment to 'superseded'
 // (its covers edges repointed to the new digest) — cold-digest-spec §5.1.
